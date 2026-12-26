@@ -1,0 +1,10 @@
+/target/
+.handoff/
+*.log
+*.bak
+*.lnk
+*.tmp
+.env*
+*.jsonl
+*.pdb
+*.zip

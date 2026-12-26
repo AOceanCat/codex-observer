@@ -1,0 +1,37 @@
+{
+  "name": "codex-observer",
+  "version": "1.0.0",
+  "description": "Codex 桌面端输入框下方实时用量统计栏（轮次/步数、tok/s、累计 token、缓存命中率、上下文占用估算、5h/周剩余额度）与右下角白龙娘挂件。",
+  "author": {
+    "name": "Local User"
+  },
+  "license": "AGPL-3.0-only",
+  "keywords": [
+    "observer",
+    "usage",
+    "tokens",
+    "quota",
+    "hud",
+    "pet"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Codex Observer 观察窗",
+    "shortDescription": "输入框下方实时用量统计栏与白龙娘挂件",
+    "longDescription": "在 Codex 桌面端输入框正下方嵌入实时轮次/步数、tok/s、累计 token、缓存命中率、上下文占比与 5h/周剩余额度，并附带右下角白龙娘挂件。由于 Windows 版 OpenAI.Codex 为 MSIX 签名只读包，本插件内嵌无界面 CDP 启动内核，并通过一键安装脚本接管桌面 ChatGPT.lnk。",
+    "developerName": "Local",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Interactive",
+      "Read"
+    ],
+    "defaultPrompt": [
+      "查看当前 Codex 会话的上下文占用、缓存命中率与 5h/周额度",
+      "检查 Codex Observer 观察窗插件运行状态与日志"
+    ],
+    "brandColor": "#10AD84",
+    "composerIcon": "./assets/composer-icon.svg",
+    "logo": "./assets/logo.svg",
+    "screenshots": []
+  }
+}

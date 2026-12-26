@@ -1,0 +1,1257 @@
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
+
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SessionStats {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pet_assets: Option<&'static str>,
+    pub state: &'static str,
+    pub completed_at: Option<String>,
+    pub turns: u64,
+    pub request_top: Vec<(u64, u64, u64, u64, u64)>,
+    pub last_input: Option<u64>,
+    pub model: Option<String>,
+    pub output: u64,
+    pub reasoning: u64,
+    pub compactions: u64,
+    pub five_reset: Option<u64>,
+    pub week_reset: Option<u64>,
+    pub history: Vec<(String, Option<f64>, Option<f64>, u64)>,
+    pub heavy: Vec<(u64, u64, u64)>,
+    pub latest_cache: Option<f64>,
+    pub ttft: Option<u64>,
+    pub parts: [u64; 8],
+    pub activity: [[u64; 2]; 4],
+    pub operations: Vec<(String, u64)>,
+    pub references: Vec<(String, u64, u64, u64)>,
+    pub groups: [u64; 3],
+    pub tools: Vec<(String, u64)>,
+    pub files: Vec<(String, u64)>,
+    pub skills: Vec<(String, u64)>,
+    pub recent: Vec<String>,
+    pub titles: HashMap<String, String>,
+    pub fallback: bool,
+    pub turn_tokens: u64,
+    pub delta: [Option<f64>; 2],
+    pub steps: u64,
+    pub speed: Option<f64>,
+    pub previous_speed: Option<f64>,
+    pub total: u64,
+    pub input: u64,
+    pub cached: u64,
+    pub used: u64,
+    pub capacity: u64,
+    pub five: Option<f64>,
+    pub week: Option<f64>,
+    pub stamp: Option<String>,
+    pub thread_id: Option<String>,
+}
+
+struct CachedFile {
+    len: u64,
+    mtime: SystemTime,
+    stats: SessionStats,
+    is_subagent: bool,
+}
+
+struct StatsCache {
+    by_path: HashMap<PathBuf, CachedFile>,
+}
+
+static CACHE: LazyLock<Mutex<StatsCache>> = LazyLock::new(|| {
+    Mutex::new(StatsCache {
+        by_path: HashMap::new(),
+    })
+});
+
+fn codex_sessions_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("CODEX_HOME") {
+        let p = PathBuf::from(home).join("sessions");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let userprofile = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    let p = PathBuf::from(userprofile).join(".codex").join("sessions");
+    p.is_dir().then_some(p)
+}
+
+fn collect_rollout_files(dir: &Path, out: &mut Vec<(PathBuf, SystemTime, u64)>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            collect_rollout_files(&path, out);
+        } else if ft.is_file() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.starts_with("rollout-") && name.ends_with(".jsonl") {
+                if let Ok(meta) = entry.metadata() {
+                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    out.push((path, mtime, meta.len()));
+                }
+            }
+        }
+    }
+}
+
+pub fn read_stats(thread_id: Option<&str>) -> Option<SessionStats> {
+    if thread_id == Some("observer-white-dragon-v1") {
+        return Some(SessionStats {
+            pet_assets: Some(include_str!("white-dragon.json")),
+            ..Default::default()
+        });
+    }
+    // A new thread can exist before its first rollout. Keep account quotas available.
+    let mut stats = lookup(thread_id).unwrap_or_else(|| SessionStats {
+        thread_id: thread_id.filter(|id| !id.is_empty()).map(str::to_owned),
+        ..Default::default()
+    });
+    stats.fallback = thread_id.is_none_or(|x| x.trim().is_empty());
+    if let Some(root) = codex_sessions_dir() {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+        let [five, week] = global_quota(&root, now);
+        stats.five = (five.reset > now).then_some(five.left);
+        stats.week = (week.reset > now).then_some(week.left);
+        stats.five_reset = (five.reset > now).then_some(five.reset);
+        stats.week_reset = (week.reset > now).then_some(week.reset);
+        let index = root.with_file_name("session_index.jsonl");
+        let revision = fs::metadata(&index)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()));
+        type Snapshot = (
+            std::time::Instant,
+            Option<(u64, Option<SystemTime>)>,
+            Vec<String>,
+            HashMap<String, String>,
+        );
+        static RECENT: Mutex<Option<Snapshot>> = Mutex::new(None);
+        let mut recent = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((t, rev, list, titles)) = recent.as_ref() {
+            if t.elapsed().as_secs() < 30 && *rev == revision {
+                stats.recent = list.clone();
+                stats.titles = titles.clone();
+                return Some(stats);
+            }
+        }
+        let names = File::open(index)
+            .map(|f| read_names(BufReader::new(f)))
+            .unwrap_or_default();
+        let mut all = Vec::new();
+        collect_rollout_files(&root, &mut all);
+        all.sort_by_key(|f| std::cmp::Reverse(f.1));
+        for (path, _, _) in all {
+            let Some(id) = rollout_thread(&path) else { continue };
+            if id.len() != 36
+                || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+                || stats.titles.contains_key(id)
+            {
+                continue;
+            }
+            let name = names.get(id).map(String::as_str).unwrap_or("");
+            if name.eq_ignore_ascii_case("Guardian review") {
+                continue;
+            }
+            let title = if name.is_empty() {
+                format!(
+                    "未命名会话 · {}",
+                    path.file_stem().and_then(|s|s.to_str())?.get(8..24).unwrap_or("").replace('T', " ")
+                )
+            } else {
+                name.to_owned()
+            };
+            stats.titles.insert(id.to_owned(), title);
+            stats.recent.push(id.to_owned());
+            if stats.recent.len() == 25 {
+                break;
+            }
+        }
+        *recent = Some((
+            std::time::Instant::now(),
+            revision,
+            stats.recent.clone(),
+            stats.titles.clone(),
+        ));
+    }
+    Some(stats)
+}
+fn read_names(reader: impl BufRead) -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    for line in reader.lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let (Some(id), Some(name)) = (v["id"].as_str(), v["thread_name"].as_str()) {
+            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !name.is_empty() {
+                names.insert(id.to_ascii_lowercase(), name.chars().take(160).collect());
+            }
+        }
+    }
+    names
+}
+#[test]
+fn recent_titles_follow_renames() {
+    let names = read_names(
+        br#"{"id":"A","thread_name":"old"}
+{"id":"A","thread_name":"new   name"}
+{"id":"b","thread_name":"new name"}
+{"id":"c""#
+            .as_slice(),
+    );
+    assert_eq!(names.len(), 2);
+    assert_eq!(names["a"], "new name");
+}
+// Continued sessions append _<segment UUID> after the original thread UUID.
+fn rollout_thread(path: &Path) -> Option<&str> {
+    let stem = path.file_stem()?.to_str()?.split('_').next()?;
+    let (prefix,id) = stem.split_at_checked(stem.len().checked_sub(36)?)?;
+    prefix.ends_with('-').then_some(id)
+}
+
+#[test]
+fn resumed_rollout_id() {
+    let id = "00000000-1111-2222-3333-444444444444";
+    for suffix in ["","_12345678-1111-2222-3333-555555555555"] {
+        let name = format!("rollout-2026-12-26T06-02-13-{id}{suffix}.jsonl");
+        assert_eq!(rollout_thread(Path::new(&name)), Some(id));
+    }
+}
+
+fn lookup(thread_id: Option<&str>) -> Option<SessionStats> {
+    let root = codex_sessions_dir()?;
+    let target_id = thread_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+
+    let mut files = Vec::new();
+    collect_rollout_files(&root, &mut files);
+    if files.is_empty() {
+        return None;
+    }
+
+    // Sort newest first
+    files.sort_by(|a, b| b.1.cmp(&a.1));
+
+    // If a specific thread_id is requested, match by filename first
+    if let Some(ref tid) = target_id {
+        for (path, mtime, len) in &files {
+            if rollout_thread(path).is_some_and(|id| id.eq_ignore_ascii_case(tid)) {
+                if let Some((stats, _)) = load_or_cache(path, *len, *mtime) {
+                    if stats.thread_id.as_deref().is_none_or(|id|id.eq_ignore_ascii_case(tid)) {
+                        return Some(stats);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
+    // Fallback: latest non-subagent rollout file (with real token usage if available)
+    let mut fallback: Option<SessionStats> = None;
+    for (path, mtime, len) in files.iter().take(20) {
+        if let Some((stats, is_subagent)) = load_or_cache(path, *len, *mtime) {
+            if !is_subagent {
+                if stats.state == "busy" || stats.state == "wait" { return Some(stats); }
+                if stats.total > 0 {
+                    return Some(stats);
+                }
+                if fallback.is_none() {
+                    fallback = Some(stats);
+                }
+            }
+        }
+    }
+    fallback
+}
+
+fn load_or_cache(path: &Path, len: u64, mtime: SystemTime) -> Option<(SessionStats, bool)> {
+    {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.by_path.get(path) {
+            if entry.len == len && entry.mtime == mtime {
+                return Some((entry.stats.clone(), entry.is_subagent));
+            }
+        }
+    }
+
+    let (stats, is_subagent) = parse_rollout_file(path)?;
+    {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        // Bound retained parsed sessions when browsing long histories.
+        if cache.by_path.len() >= 64 && !cache.by_path.contains_key(path) {
+            if let Some(old) = cache.by_path.iter().min_by_key(|(_, f)| f.mtime).map(|(p,_)| p.clone()) {
+                cache.by_path.remove(&old);
+            }
+        }
+        cache.by_path.insert(
+            path.to_path_buf(),
+            CachedFile {
+                len,
+                mtime,
+                stats: stats.clone(),
+                is_subagent,
+            },
+        );
+    }
+    Some((stats, is_subagent))
+}
+
+// Count only visible payload text. Never cache the text itself.
+fn text_tokens(text: &str) -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    static HASH: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    static MEM: LazyLock<Mutex<HashMap<(u64, usize), u64>>> = LazyLock::new(Default::default);
+    if text.is_empty() {
+        return 0;
+    }
+    let key = (HASH.hash_one(text), text.len());
+    if let Some(n) = MEM
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied()
+    {
+        return n;
+    }
+    let bpe = tiktoken_rs::o200k_base_singleton();
+    let mut rem = text;
+    let mut n = 0;
+    while !rem.is_empty() {
+        let end = rem.floor_char_boundary(rem.len().min(16384));
+        let (chunk, tail) = rem.split_at(end);
+        n += bpe.count_ordinary(chunk) as u64;
+        rem = tail;
+    }
+    let mut mem = MEM.lock().unwrap_or_else(|e| e.into_inner());
+    if mem.len() >= 32768 {
+        mem.clear()
+    }
+    mem.insert(key, n);
+    n
+}
+fn payload_tokens(v: &Value) -> u64 {
+    match v {
+        Value::String(t) => text_tokens(t),
+        Value::Array(v) => v.iter().map(payload_tokens).sum(),
+        Value::Object(_) => ["text", "content", "output", "input", "arguments"]
+            .iter()
+            .find_map(|k| v.get(k))
+            .map(payload_tokens)
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
+    let file = File::open(path).ok()?;
+    let reader = BufReader::new(file);
+
+    let mut stats = SessionStats::default();
+    let mut is_subagent = false;
+    let mut last_total_tokens: u64 = 0;
+    let mut current_output_tokens: u64 = 0;
+    let mut turn_start_output: Option<u64> = None;
+    let mut turn_start_ts_ms: Option<i64> = None;
+
+    let mut tools = HashMap::new();
+    let mut files = HashMap::new();
+    let mut skills = HashMap::new();
+    let mut start = 0;
+    let mut baseline = [None, None];
+    let mut resets = [None, None];
+    let mut calls: HashMap<String, (usize, usize, String, u64, Vec<(String, bool)>)> =
+        HashMap::new();
+    let mut requests = std::collections::HashSet::new();
+    let mut request_output = 0u64;
+    let mut compact_ids = std::collections::HashSet::<String>::new();
+    let mut has_activity = false;
+    let mut has_boundary = false;
+    let mut step = 0u64;
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            continue;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+
+        let ts = v.get("timestamp").and_then(Value::as_str);
+        if let Some(t) = ts {
+            stats.stamp = Some(t.to_string());
+        }
+
+        let top_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+        let payload = v.get("payload");
+        let kind = payload.and_then(|p|p["type"].as_str()).unwrap_or("");
+        if top_type == "compacted" || (top_type == "response_item" && kind == "compaction") {
+            // A leading summary can be inherited from a different session.
+            let id = payload.and_then(|p|p["compaction_response_id"].as_str().or_else(||p["id"].as_str()));
+            if id.filter(|v| !v.is_empty()).is_some_and(|v| !compact_ids.insert(v.to_owned())) { continue; }
+            if has_activity && !has_boundary { stats.compactions += 1; }
+            has_boundary = true;
+            stats.parts = [0; 8];
+            if let Some(p) = payload { stats.parts[7] = payload_tokens(&p["message"]); }
+            continue;
+        }
+        if (top_type == "event_msg" && matches!(kind,"task_started"|"user_message"|"agent_message"))
+            || (top_type == "response_item" && matches!(kind,"message"|"function_call"|"custom_tool_call")) {
+            has_activity = true;
+            has_boundary = false;
+        }
+        if top_type == "token_usage_record" {
+            if let Some(p) = payload {
+                if let Some(id) = p["response_id"].as_str().filter(|x| !x.is_empty()) {
+                    if !requests.insert(id.to_owned()) {
+                        continue;
+                    }
+                }
+                let u = &p["usage"];
+                if turn_start_output.is_some() {
+                    request_output = request_output.saturating_add(u["output_tokens"].as_u64().unwrap_or(0));
+                }
+                if let Some(total) = u["total_tokens"].as_u64().filter(|v| *v > 0) {
+                    step += 1;
+                    let input = u["input_tokens"].as_u64().unwrap_or(0);
+                    let output = u["output_tokens"].as_u64().unwrap_or(0);
+                    stats.last_input = Some(input);
+                    stats
+                        .request_top
+                        .push((step, stats.turns, total, input, output));
+                    stats.request_top.sort_by_key(|x| std::cmp::Reverse(x.2));
+                    stats.request_top.truncate(5);
+                }
+            }
+            continue;
+        }
+
+        if top_type == "session_meta" {
+            if let Some(p) = payload {
+                if let Some(id) = p.get("id").and_then(Value::as_str) {
+                    stats.thread_id = Some(id.to_string());
+                }
+                if p["source"].get("subagent").is_some_and(|v| !v.is_null()) || p.get("parent_thread_id")
+                    .is_some_and(|pv| !pv.is_null() && pv.as_str().is_some_and(|s| !s.is_empty()))
+                {
+                    is_subagent = true;
+                }
+            }
+            continue;
+        }
+
+        if let Some(p) = payload {
+            if top_type == "turn_context" {
+                if let Some(m) = p["model"].as_str() {
+                    stats.model = Some(m.chars().take(70).collect());
+                }
+            }
+
+            if top_type == "response_item" {
+                let kind = p["type"].as_str().unwrap_or("");
+                let group = match kind {
+                    "message" => {
+                        if matches!(p["role"].as_str(), Some("system" | "developer")) {
+                            0
+                        } else {
+                            2
+                        }
+                    }
+                    "function_call"
+                    | "function_call_output"
+                    | "custom_tool_call"
+                    | "custom_tool_call_output"
+                    | "web_search_call" => 1,
+                    _ => continue,
+                };
+
+                let tokens = payload_tokens(p) + text_tokens(p["name"].as_str().unwrap_or(""));
+                stats.groups[group] += tokens;
+                let key = p["call_id"].as_str().unwrap_or("").to_owned();
+                if group != 1 {
+                    let part = if group == 0 {
+                        0
+                    } else if line.contains("<environment_context>")
+                        || line.contains("<INSTRUCTIONS>")
+                    {
+                        5
+                    } else {
+                        7
+                    };
+                    stats.parts[part] += tokens;
+                } else if kind.ends_with("_output") {
+                    if let Some((g, part, _, cost, _)) = calls.get_mut(&key) {
+                        stats.parts[*part] += tokens;
+                        stats.activity[*g][1] += tokens;
+                        *cost += tokens;
+                    } else {
+                        stats.parts[6] += tokens;
+                    }
+                }
+                if matches!(
+                    kind,
+                    "function_call" | "custom_tool_call" | "web_search_call"
+                ) {
+                    let name = p["name"].as_str().unwrap_or(kind);
+                    *tools
+                        .entry(name.chars().take(96).collect::<String>())
+                        .or_insert(0u64) += 1;
+                    let a = p["arguments"]
+                        .as_str()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .unwrap_or(Value::Null);
+                    let raw_cmd = a["cmd"]
+                        .as_str()
+                        .or_else(|| a["command"].as_str())
+                        .or_else(|| p["input"].as_str())
+                        .unwrap_or("");
+                    let cmd = raw_cmd.to_lowercase();
+                    let has =
+                        |xs: &[&str]| xs.iter().any(|x| name.contains(x) || cmd.starts_with(x));
+                    let write = has(&[
+                        "write",
+                        "edit",
+                        "patch",
+                        "set-content",
+                        "add-content",
+                        "out-file",
+                    ]);
+                    let part = if name.contains("agent") {
+                        2
+                    } else if cmd.contains("skill.md") {
+                        3
+                    } else if name.contains("plugin") {
+                        4
+                    } else if name.starts_with("mcp__") {
+                        1
+                    } else {
+                        6
+                    };
+                    let mut g = if matches!(part, 1 | 2 | 4) {
+                        3
+                    } else if write {
+                        2
+                    } else if has(&[
+                        "read",
+                        "search",
+                        "get-content",
+                        "cat ",
+                        "rg ",
+                        "select-string",
+                        "view_image",
+                    ]) {
+                        0
+                    } else {
+                        1
+                    };
+                    stats.parts[part] += tokens;
+                    stats.activity[g][0] += 1;
+                    stats.activity[g][1] += tokens;
+                    let mut refs = Vec::new();
+                    let mut note = |raw: &str, writing: bool| {
+                        let clean = raw
+                            .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('))
+                            .replace('\\', "/");
+                        let mut parts = clean.rsplit('/');
+                        let leaf = parts.next().unwrap_or("");
+                        if leaf.len() > 100
+                            || leaf.starts_with('-')
+                            || leaf.contains(['?', '#', '='])
+                            || !leaf.contains('.')
+                            || leaf == ".."
+                        {
+                            return;
+                        }
+                        if leaf.eq_ignore_ascii_case("skill.md") {
+                            if let Some(n) = parts.next() {
+                                *skills
+                                    .entry(n.chars().take(70).collect::<String>())
+                                    .or_insert(0u64) += 1;
+                            }
+                        } else {
+                            refs.push((leaf.to_owned(), writing));
+                            *files.entry(leaf.to_owned()).or_insert(0u64) += 1;
+                        }
+                    };
+                    for key in ["file_path", "path", "filename"] {
+                        if let Some(x) = a[key].as_str() {
+                            note(x, write);
+                        }
+                    }
+                    if !raw_cmd.is_empty() {
+                        let cmd = raw_cmd
+                            .replace("\\n", ";")
+                            .replace([';', '|', '`', '"'], "\n");
+                        let cmd = cmd.replace("cmd:", "\n").replace("cmd :", "\n");
+                        for l in cmd.lines().take(80) {
+                            let mut tokens = l.split_whitespace();
+                            let op = tokens.next().unwrap_or("").to_ascii_lowercase();
+                            if matches!(
+                                op.as_str(),
+                                "cat"
+                                    | "get-content"
+                                    | "set-content"
+                                    | "add-content"
+                                    | "type"
+                                    | "select-string"
+                                    | "out-file"
+                                    | "head"
+                                    | "tail"
+                            ) {
+                                for t in tokens.take_while(|t| !matches!(*t, "|" | ";")) {
+                                    if !t.starts_with('-') && !t.chars().all(|c| c.is_ascii_digit())
+                                    {
+                                        note(
+                                            t,
+                                            matches!(
+                                                op.as_str(),
+                                                "set-content" | "add-content" | "out-file"
+                                            ),
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if name == "apply_patch" {
+                        for l in p["input"].as_str().unwrap_or("").lines() {
+                            if l.starts_with("*** ") {
+                                if let Some((_, f)) = l.split_once(" File: ") {
+                                    note(f, true)
+                                }
+                            }
+                        }
+                    }
+                    if name == "exec" && !refs.is_empty() {
+                        let group = if refs.iter().any(|x| x.1) { 2 } else { 0 };
+                        stats.activity[g][0] -= 1;
+                        stats.activity[g][1] -= tokens;
+                        g = group;
+                        stats.activity[g][0] += 1;
+                        stats.activity[g][1] += tokens;
+                    }
+                    let key = if key.is_empty() {
+                        format!("anonymous-{}", calls.len())
+                    } else {
+                        key
+                    };
+                    calls.insert(
+                        key,
+                        (g, part, name.chars().take(64).collect(), tokens, refs),
+                    );
+                }
+            }
+        }
+        if top_type != "event_msg" {
+            continue;
+        }
+        let Some(p) = payload else {
+            continue;
+        };
+        let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
+
+        match ptype {
+            "request_user_input"
+            | "exec_approval_request"
+            | "apply_patch_approval_request"
+            | "request_permissions" => {
+                stats.state = "wait";
+            }
+            "exec_command_begin" | "request_user_input_response" | "approval_resolved" => {
+                if stats.state == "wait" {
+                    stats.state = "busy";
+                }
+            }
+            "task_started" => {
+                stats.state = "busy";
+                stats.turns += 1;
+                start = stats.total;
+                baseline = [stats.five, stats.week];
+                resets = [stats.five_reset, stats.week_reset];
+                stats.delta = [None, None];
+                stats.previous_speed = stats.speed.take();
+                request_output = 0;
+                stats.ttft = None;
+                stats.completed_at = None;
+                turn_start_output = Some(current_output_tokens);
+                turn_start_ts_ms = ts.and_then(parse_iso_ms);
+            }
+            "token_count" => {
+                if let Some(info) = p.get("info") {
+                    if let Some(total_u) = info.get("total_token_usage") {
+                        let total = total_u
+                            .get("total_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let input = total_u
+                            .get("input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let cached = total_u
+                            .get("cached_input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let output = total_u
+                            .get("output_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+
+                        if total > last_total_tokens {
+                            stats.steps += 1;
+                            stats
+                                .heavy
+                                .push((stats.steps, stats.turns, total - last_total_tokens));
+                            stats.heavy.sort_by_key(|x| std::cmp::Reverse(x.2));
+                            stats.heavy.truncate(5);
+                            last_total_tokens = total;
+                        }
+                        if total > 0 {
+                            stats.total = total;
+                            stats.input = input;
+                            stats.cached = cached;
+                            stats.output = output;
+                            stats.reasoning =
+                                total_u["reasoning_output_tokens"].as_u64().unwrap_or(0);
+                            current_output_tokens = output;
+                        }
+                    }
+
+                    if let Some(last_u) = info.get("last_token_usage") {
+                        stats.last_input = last_u["input_tokens"].as_u64().or(stats.last_input);
+                        stats.latest_cache = last_u["input_tokens"]
+                            .as_u64()
+                            .filter(|n| *n > 0)
+                            .zip(last_u["cached_input_tokens"].as_u64())
+                            .map(|(n, c)| 100.0 * c as f64 / n as f64);
+                        let used = last_u
+                            .get("total_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or_else(|| {
+                                last_u
+                                    .get("input_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0)
+                                    + last_u
+                                        .get("output_tokens")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0)
+                            });
+                        if used > 0 {
+                            stats.used = used;
+                        }
+                    }
+
+                    if let Some(cap) = info.get("model_context_window").and_then(Value::as_u64) {
+                        if cap > 0 {
+                            stats.capacity = cap;
+                        }
+                    }
+                }
+
+                let rl = &p["rate_limits"];
+                if rl["limit_id"].as_str().is_some_and(|id| id != "codex") {
+                    continue;
+                }
+                let before = (stats.five, stats.week, stats.five_reset, stats.week_reset);
+                for k in ["primary", "secondary"] {
+                    let q = &rl[k];
+                    let Some(n) = q["used_percent"].as_f64() else {
+                        continue;
+                    };
+                    if !(0.0..=100.0).contains(&n) { continue; }
+                    let left = Some(100. - n);
+                    let reset = q["resets_at"].as_u64();
+                    match q["window_minutes"].as_u64() {
+                        Some(300) => {
+                            stats.five = left;
+                            stats.five_reset = reset;
+                        }
+                        Some(10080) => {
+                            stats.week = left;
+                            stats.week_reset = reset;
+                        }
+                        _ => continue,
+                    }
+                }
+                if before != (stats.five, stats.week, stats.five_reset, stats.week_reset) {
+                    stats.history.push((
+                        ts.unwrap_or("").into(),
+                        stats.five,
+                        stats.week,
+                        stats.turns,
+                    ));
+                    if stats.history.len() > 200 {
+                        stats.history.remove(0);
+                    }
+                }
+                for (i, (left, reset)) in [
+                    (stats.five, stats.five_reset),
+                    (stats.week, stats.week_reset),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    stats.delta[i] = if resets[i] == reset {
+                        baseline[i].zip(left).and_then(|(a, b)| (a >= b).then_some(a - b))
+                    } else {
+                        None
+                    };
+                }
+            }
+            "turn_aborted" => {
+                stats.state = "aborted";
+                turn_start_output = None;
+                turn_start_ts_ms = None;
+            }
+            "task_complete" => {
+                stats.state = "complete";
+                stats.completed_at = ts.map(str::to_owned);
+                if let Some(start_out) = turn_start_output.take() {
+                    let delta_out = current_output_tokens.saturating_sub(start_out).max(request_output);
+                    stats.ttft = p["time_to_first_token_ms"].as_u64();
+                    let dur_ms = p.get("duration_ms").and_then(Value::as_u64).filter(|ms| *ms > 0).or_else(|| {
+                        let end = ts.and_then(parse_iso_ms)?;
+                        let start = turn_start_ts_ms?;
+                        let diff = end - start;
+                        (diff > 0).then_some(diff as u64)
+                    });
+                    if let Some(ms) = dur_ms {
+                        if ms > 0 && delta_out > 0 {
+                            let spd = (delta_out as f64) / (ms as f64 / 1000.0);
+                            stats.speed = Some((spd * 10.0).round() / 10.0);
+                        }
+                    }
+                }
+                turn_start_ts_ms = None;
+            }
+            _ => {}
+        }
+    }
+
+    // If a turn is currently in progress, estimate live speed
+    if let (Some(start_out), Some(start_ts), Some(last_stamp)) =
+        (turn_start_output, turn_start_ts_ms, &stats.stamp)
+    {
+        let delta_out = current_output_tokens.saturating_sub(start_out).max(request_output);
+        if delta_out > 0 {
+            if let Some(end_ts) = parse_iso_ms(last_stamp) {
+                let diff = end_ts - start_ts;
+                if diff > 0 {
+                    let spd = (delta_out as f64) / (diff as f64 / 1000.0);
+                    stats.speed = Some((spd * 10.0).round() / 10.0);
+                }
+            }
+        }
+    }
+
+    let mut references: HashMap<String, (u64, u64, u64)> = HashMap::new();
+    for (_, _, tool, cost, refs) in calls.into_values() {
+        let label = format!(
+            "[{}] {}",
+            tool,
+            refs.first().map(|x| x.0.as_str()).unwrap_or("")
+        );
+        stats.operations.push((label, cost));
+        for (file, write) in &refs {
+            let entry = references.entry(file.clone()).or_default();
+            if *write {
+                entry.1 += 1
+            } else {
+                entry.0 += 1
+            }
+            entry.2 += cost / refs.len() as u64;
+        }
+    }
+    stats
+        .operations
+        .sort_by_key(|x| (std::cmp::Reverse(x.1), x.0.clone()));
+    stats.operations.truncate(5);
+    stats.references = references
+        .into_iter()
+        .map(|(f, (r, w, b))| (f, r, w, b))
+        .collect();
+    stats.references.sort_by_key(|x| {
+        (
+            std::cmp::Reverse(x.1 + x.2),
+            std::cmp::Reverse(x.3),
+            x.0.clone(),
+        )
+    });
+    stats.references.truncate(5);
+    stats.turn_tokens = stats.total.saturating_sub(start);
+    fn rank(map: HashMap<String, u64>) -> Vec<(String, u64)> {
+        let mut v: Vec<_> = map.into_iter().collect();
+        v.sort_by_key(|x| (std::cmp::Reverse(x.1), x.0.clone()));
+        v.truncate(30);
+        v
+    }
+    stats.tools = rank(tools);
+    stats.files = rank(files);
+    stats.skills = rank(skills);
+    Some((stats, is_subagent))
+}
+
+fn parse_iso_ms(s: &str) -> Option<i64> {
+    // Minimal RFC3339 parser for YYYY-MM-DDTHH:MM:SS(.sss)?Z
+    let s = s.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let mo: i64 = s.get(5..7)?.parse().ok()?;
+    let d: i64 = s.get(8..10)?.parse().ok()?;
+    let h: i64 = s.get(11..13)?.parse().ok()?;
+    let mi: i64 = s.get(14..16)?.parse().ok()?;
+    let sec: i64 = s.get(17..19)?.parse().ok()?;
+
+    let mut ms: i64 = 0;
+    if s.as_bytes().get(19) == Some(&b'.') {
+        let frac: String = s[20..].chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !frac.is_empty() {
+            let mut padded = frac;
+            while padded.len() < 3 {
+                padded.push('0');
+            }
+            ms = padded[..3].parse().unwrap_or(0);
+        }
+    }
+
+    let days = days_from_civil(y, mo, d);
+    Some((((days * 24 + h) * 60 + mi) * 60 + sec) * 1000 + ms)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_local_session_if_present() {
+        let stats = read_stats(None);
+        if let Some(s) = stats {
+            assert!(s.turns > 0, "expected turns > 0");
+            assert!(s.steps > 0, "expected steps > 0");
+            assert!(s.total > 0, "expected total > 0");
+            assert!(s.capacity > 0, "expected capacity > 0");
+            if s.input > 0 {
+                let pct = 100.0 * (s.cached as f64) / (s.input as f64);
+                assert!((0.0..=100.0).contains(&pct));
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod inspector_tests {
+    use super::*;
+    #[test]
+    fn limits_steps_and_tools() {
+        let f = std::env::temp_dir().join(format!("observer-check-{}.jsonl", std::process::id()));
+        fs::write(&f,r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"secondary":{"window_minutes":300,"used_percent":10,"resets_at":90}}}}
+{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":50,"output_tokens":8}},"rate_limits":{"secondary":{"window_minutes":300,"used_percent":12,"resets_at":90}}}}
+{"type":"response_item","payload":{"type":"function_call","name":"read_file","arguments":"{\"path\":\"a/test.js\"}"}}
+{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":50,"output_tokens":8}},"rate_limits":{"secondary":{"window_minutes":300,"used_percent":12,"resets_at":90}}}}
+{"type":"compacted"}
+{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":10080,"used_percent":10,"resets_at":800}}}}
+{"bad"
+"#).unwrap();
+        let (s, _) = parse_rollout_file(&f).unwrap();
+        fs::remove_file(f).unwrap();
+        assert_eq!(s.five, Some(88.));
+        assert_eq!(s.week, Some(90.));
+        assert_eq!(s.history.len(), 3);
+        assert_eq!(s.heavy, vec![(1, 1, 50)]);
+        assert_eq!(s.delta[0], Some(2.));
+        assert_eq!(s.files[0].0, "test.js");
+        assert_eq!(s.compactions, 1);
+    }
+}
+
+#[test]
+fn verify_token_measurements() {
+    assert_eq!(text_tokens("hello world"), 2);
+    assert_eq!(
+        payload_tokens(
+            &serde_json::json!({"type":"message","content":[{"text":"hello world","id":"ignore"}]})
+        ),
+        2
+    );
+    let f = std::env::temp_dir().join(format!("obs-token-{}.jsonl", std::process::id()));
+    fs::write(&f,r#"{"type":"token_usage_record","payload":{"response_id":"abc","usage":{"input_tokens":120,"output_tokens":15,"total_tokens":135}}}
+{"type":"token_usage_record","payload":{"response_id":"abc","usage":{"input_tokens":120,"output_tokens":15,"total_tokens":135}}}
+{"type":"response_item","payload":{"type":"function_call","name":"read","arguments":"hello world","call_id":"test"}}
+{"type":"response_item","payload":{"type":"function_call_output","output":"hello world","call_id":"test"}}"#).unwrap();
+    let (s, _) = parse_rollout_file(&f).unwrap();
+    fs::remove_file(f).unwrap();
+    assert_eq!(s.request_top, vec![(1, 0, 135, 120, 15)]);
+    assert_eq!(s.activity[0][1], 5);
+    assert_eq!(s.parts[6], 5);
+}
+
+#[test]
+fn pet_state_transitions() {
+    let f = std::env::temp_dir().join(format!("observer-state-{}.jsonl", std::process::id()));
+    let mut log = String::new();
+    for (event, expected) in [
+        ("task_started", "busy"),
+        ("exec_approval_request", "wait"),
+        ("exec_command_begin", "busy"),
+        ("task_complete", "complete"),
+        ("task_started", "busy"),
+        ("turn_aborted", "aborted"),
+    ] {
+        let v = serde_json::json!({"type":"event_msg","timestamp":"2026-01-01T00:00:01Z","payload":{"type":event}});
+        log.push_str(&v.to_string());
+        log.push('\n');
+        fs::write(&f, &log).unwrap();
+        assert_eq!(parse_rollout_file(&f).unwrap().0.state, expected);
+    }
+    fs::remove_file(f).unwrap();
+    let a: Value = serde_json::from_str(
+        read_stats(Some("observer-white-dragon-v1"))
+            .unwrap()
+            .pet_assets
+            .unwrap(),
+    )
+    .unwrap();
+    for k in ["idle", "eat", "xd", "grin", "wait", "blink", "review_alert"] {
+        assert!(a[k].as_str().unwrap().starts_with("data:"))
+    }
+}
+
+use std::io::{Seek, SeekFrom};
+#[derive(Clone, Copy, Default, Debug)]
+struct Reading {
+    at: u64,
+    reset: u64,
+    left: f64,
+}
+#[derive(Default)]
+struct QuotaLog {
+    offset: u64,
+    revision: Option<(u64, SystemTime)>,
+    values: [Reading; 2],
+}
+impl QuotaLog {
+    fn update(&mut self, path: &Path, len: u64, time: SystemTime, now: u64) -> std::io::Result<()> {
+        if self.revision == Some((len, time)) {
+            return Ok(());
+        }
+        let mut file = File::open(path)?;
+        if self.revision.is_some_and(|(old, _)| len <= old) {
+            *self = Self::default()
+        }
+        file.seek(SeekFrom::Start(self.offset))?;
+        // Never advance past the metadata snapshot if Codex appends during a scan.
+        let file = std::io::Read::take(file, len.saturating_sub(self.offset));
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            if line.last() == Some(&b'\n') {
+                self.offset += n as u64
+            }
+            if !line.starts_with(b"{")
+                || !line[..line.len().min(200)]
+                    .windows(11)
+                    .any(|x| x == b"token_count")
+            {
+                continue;
+            }
+            let Ok(v) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            let p = &v["payload"];
+            if v["type"] != "event_msg" || p["type"] != "token_count" {
+                continue;
+            }
+            let r = &p["rate_limits"];
+            if r["limit_id"].as_str().is_some_and(|id| id != "codex") {
+                continue;
+            }
+            let Some(at) = v["timestamp"]
+                .as_str()
+                .and_then(parse_iso_ms)
+                .and_then(|x| u64::try_from(x).ok())
+            else {
+                continue;
+            };
+            if at / 1000 > now + 60 {
+                continue;
+            }
+            for key in ["primary", "secondary"] {
+                let q = &r[key];
+                let i = match q["window_minutes"].as_u64() {
+                    Some(300) => 0,
+                    Some(10080) => 1,
+                    _ => continue,
+                };
+                let (Some(reset), Some(used)) =
+                    (q["resets_at"].as_u64(), q["used_percent"].as_f64())
+                else {
+                    continue;
+                };
+                if reset > now && (0.0..=100.0).contains(&used) && at >= self.values[i].at {
+                    self.values[i] = Reading {
+                        at,
+                        reset,
+                        left: 100. - used,
+                    };
+                }
+            }
+        }
+        self.revision = Some((len, time));
+        Ok(())
+    }
+}
+fn global_quota(root: &Path, now: u64) -> [Reading; 2] {
+    static LOGS: LazyLock<Mutex<HashMap<PathBuf, QuotaLog>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut files = Vec::new();
+    collect_rollout_files(root, &mut files);
+    let mut logs = LOGS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut best = [Reading::default(); 2];
+    for (path, time, len) in files {
+        if time
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            + 8 * 86400
+            < now
+        {
+            continue;
+        }
+        let log = logs.entry(path.clone()).or_default();
+        let _ = log.update(&path, len, time, now);
+        for (dst, val) in best.iter_mut().zip(log.values) {
+            if val.reset > now && val.at > dst.at {
+                *dst = val
+            }
+        }
+    }
+    best
+}
+#[test]
+fn global_windows() {
+    use std::io::Write;
+    let root = std::env::temp_dir().join(format!("quota-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let put = |name: &str, t: u64, w: u64, n: u64, reset: u64| {
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join(format!("rollout-{name}.jsonl")))
+            .unwrap();
+        writeln!(f,"{}",serde_json::json!({"timestamp":format!("1970-01-01T00:00:{t:02}Z"),"type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"window_minutes":w,"used_percent":n,"resets_at":reset}}}})).unwrap();
+    };
+    put("a", 10, 300, 22, 100);
+    put("b", 15, 10080, 15, 200);
+    put("b", 8, 300, 45, 90);
+    assert_eq!(global_quota(&root, 20).map(|q| q.left), [78., 85.]);
+    put("b", 21, 300, 31, 100);
+    assert_eq!(global_quota(&root, 22).map(|q| q.left), [69., 85.]);
+    assert_eq!(global_quota(&root, 100).map(|q| q.reset), [0, 200]);
+    for n in ["a", "b"] {
+        fs::remove_file(root.join(format!("rollout-{n}.jsonl"))).unwrap()
+    }
+    fs::remove_dir(root).unwrap()
+}
+#[test]
+fn check_local_quota() {
+    if let Some(root) = codex_sessions_dir() {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        eprintln!("local windows {:?}", global_quota(&root, now));
+    }
+}
+
+#[test]
+fn verify_live_pet_thread() {
+    if let Ok(id) = std::env::var("OBSERVER_TEST_THREAD") {
+        let s=read_stats(Some(&id)).unwrap();
+        assert_eq!(s.thread_id.as_ref(),Some(&id));
+        eprintln!("pet state={} stamp={:?} completion={:?}",s.state,s.stamp,s.completed_at);
+        assert!(s.state=="busy" || s.state=="complete");
+    }
+}
+
+
+#[test]
+fn qa_new_turn_and_limit_isolation() {
+    let path=std::env::temp_dir().join(format!("observer-turn-{}.jsonl",std::process::id()));
+    fs::write(&path,r#"{"type":"session_meta","payload":{"source":{"subagent":{"thread_spawn":{}}}}}
+{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"event_msg","timestamp":"2026-01-01T01:02:03Z","payload":{"type":"task_complete","time_to_first_token_ms":550}}
+{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"window_minutes":300,"used_percent":12,"resets_at":100}}}}
+{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"other","primary":{"window_minutes":300,"used_percent":98,"resets_at":100}}}}
+{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":300,"used_percent":-1,"resets_at":100}}}}
+"#).unwrap();
+    let (s,sub)=parse_rollout_file(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    assert!(sub);
+    assert_eq!((s.state,s.ttft,s.completed_at,s.five),("busy",None,None,Some(88.)));
+}
+#[test]
+fn qa_partial_quota_record() {
+    let path=std::env::temp_dir().join(format!("observer-part-{}.jsonl",std::process::id()));
+    let data=r#"{"type":"event_msg","timestamp":"1970-01-01T00:00:10Z","payload":{"type":"token_count","rate_limits":{"secondary":{"window_minutes":10080,"used_percent":25,"resets_at":999}}}}"#;
+    fs::write(&path,data).unwrap();
+    let mut log=QuotaLog::default();
+    log.update(&path,40,SystemTime::now(),20).unwrap();
+    assert_eq!(log.values[1].reset,0);
+    log.update(&path,data.len() as u64,SystemTime::now(),20).unwrap();
+    fs::remove_file(path).unwrap();
+    assert_eq!(log.values[1].left,75.);
+}
+
+#[test]
+fn qa_compaction_and_rate() {
+    let path=std::env::temp_dir().join(format!("observer-speed-{}.jsonl",std::process::id()));
+    let data=r#"{"type":"response_item","payload":{"type":"compaction","id":"inherited"}}
+{"timestamp":"2026-01-01T00:00:00Z","type":"event_msg","payload":{"type":"task_started"}}
+{"type":"response_item","payload":{"type":"compaction","id":"A"}}
+{"type":"compacted","payload":{"message":"summary"}}
+{"type":"token_usage_record","payload":{"response_id":"one","usage":{"output_tokens":90}}}
+{"type":"token_usage_record","payload":{"response_id":"one","usage":{"output_tokens":90}}}
+{"timestamp":"2026-01-01T00:00:03Z","type":"event_msg","payload":{"type":"task_complete","duration_ms":0}}
+"#;
+    fs::write(&path,data).unwrap();
+    let s=parse_rollout_file(&path).unwrap().0;
+    assert_eq!((s.compactions,s.speed),(1,Some(30.)));
+    fs::write(&path,format!("{}{}",data,r#"{"timestamp":"2026-01-01T00:01:00Z","type":"event_msg","payload":{"type":"task_started"}}
+{"type":"compacted","payload":{"message":"new"}}
+"#)).unwrap();
+    let s=parse_rollout_file(&path).unwrap().0;
+    fs::remove_file(path).unwrap();
+    assert_eq!((s.compactions,s.previous_speed,s.speed),(2,Some(30.),None));
+}

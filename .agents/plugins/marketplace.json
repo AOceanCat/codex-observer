@@ -1,0 +1,20 @@
+{
+  "name": "codex-observer-local",
+  "interface": {
+    "displayName": "Codex Observer Local"
+  },
+  "plugins": [
+    {
+      "name": "codex-observer",
+      "source": {
+        "source": "local",
+        "path": "./plugins/codex-observer"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}
