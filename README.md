@@ -1,46 +1,69 @@
-# Codex Observer 观察窗
+**简体中文** · [English](README.en.md)　|　[版本发布](https://github.com/AOceanCat/codex-observer/releases) · [更新日志](CHANGELOG.md) · [从源码构建](docs/BUILD.md)
 
-Windows x64 · Codex 本地插件 · AGPL-3.0-only
+![Codex Observer 观察窗 · 白龙娘桌宠与实时额度监控](docs/media/social-preview.png)
 
-在输入框下方查看轮次、输出速率、缓存命中率、上下文占比、压缩次数和剩余额度。点击统计栏展开会话详情，点击白龙娘查看额度，右键可更换立绘和音效。
+[![下载 Windows x64 安装包 v1.1.1](docs/media/download.svg)](https://github.com/AOceanCat/codex-observer/releases/download/v1.1.1/codex-observer-v1.1.1-windows-x64.zip) [![AGPL-3.0-only](docs/media/license.svg)](LICENSE)
 
-## 下载与准备
+**Codex Observer** 是 Windows 版 Codex 的非官方本地插件。点一下白龙娘，就能看到 **5 小时和本周还剩多少额度**。想一直看着数字变化，可以把额度固定在输入框下方。
 
-选择 **Code → Download ZIP**，完整解压后进入含 `双击安装观察窗插件.bat` 的目录。请保留 `.agents` 和 `.codex-plugin` 隐藏目录。仅支持本项目适配的 Windows MSIX 版 ChatGPT / Codex，请先确保桌面存在 `ChatGPT.lnk`。安装与卸载已内置为纯 Rust 零依赖实现，**不再需要 Python**。
+<img align="right" width="238" src="docs/media/dragon.gif" alt="Windows 实机演示，点击白龙娘后弹出 5 小时和每周剩余额度">
 
-> **安装前请保存工作。** 安装和卸载脚本会关闭并重启桌面客户端，修改本地 Codex 配置及桌面快捷方式。此项目为非官方社区工具，包含预编译的 Windows 程序，使用本机调试端口 9229 加载界面。本机其他程序也可能通过该端口访问客户端内容。请仅在可信电脑上使用，不要将端口暴露到网络。可按[构建说明](docs/BUILD.md)自行编译。
+## 让白龙娘帮你盯着额度
 
-## 数据说明
+- **单击**白龙娘看额度，再点一次看她的台词，第三次收起气泡。
+- **右键**打开用量卡片和挂件设置，能换立绘、调音量，也能关闭提醒。拖动她就能换位置。
+- **中键**直接打开观察窗。点击统计栏也能打开，勾选「常显剩余额度」即可把两档额度放在输入框下方。
+- 等待确认或任务完成时，白龙娘会用不同表情和气泡提醒你。
 
-统计来源为本机 Codex 会话日志。额度采用本地最新有效记录，可能滞后于服务端，多账号共用目录时可能混用。生成速率按整轮时间计算，包含工具等待。带 ≈ 的分项是本地估算。挂件设置保存在客户端，卸载不清除个人会话。
+动图录自 Windows 桌面客户端。为保护隐私，录制时放大了桌宠，并遮住了背后的对话。
 
-## 一键使用
-- **安装 / 更新**：双击 `双击安装观察窗插件.bat`
-  - 自动部署到 `%USERPROFILE%\.codex\plugins\local-marketplaces\codex-observer-local`
-  - 自动在 `%USERPROFILE%\.codex\config.toml` 注册本地插件市场与启用 `codex-observer`
-  - 自动备份原桌面 `ChatGPT.lnk` 并将其指向插件目录内的 `runtime\Codex launcher.exe`
-  - 自动重启 Codex 生效（以后只需直接点桌面原 `ChatGPT.lnk` 图标）
-- **卸载 / 恢复原版**：双击 `双击卸载观察窗插件.bat`
-  - 移除 `config.toml` 中的插件注册
-  - 恢复原始桌面 `ChatGPT.lnk`
-  - 清理插件部署目录与缓存
+<br clear="right">
 
-## 目录结构
-```text
-codex-observer/
-├── .agents/plugins/marketplace.json         # Codex 本地插件市场清单
-├── plugins/codex-observer/
-│   ├── .codex-plugin/plugin.json            # Codex 原生插件清单
-│   ├── assets/                              # logo.svg / composer-icon.svg
-│   ├── skills/codex-observer/SKILL.md       # 对话内排障与用量查询技能
-│   └── runtime/
-│       ├── Codex launcher.exe               # 内嵌无界面 CDP 注入内核
-│       └── app.ico                          # 官方风格图标
-├── setup.ps1                                # 安装 / 卸载主脚本
-├── 双击安装观察窗插件.bat
-├── 双击卸载观察窗插件.bat
-└── LICENSE                                  # AGPL-3.0-only
+## 从统计栏找到用量变化的原因
+
+![输入框下方的实机统计栏，显示轮次、速度、累计用量、缓存命中率、上下文占比与两档额度](docs/media/strip.png)
+
+**上下文占用和剩余额度是两个不同的数字。** 下图中，当前对话用了约 61% 的上下文窗口，账号的 5 小时额度还剩 94%，周额度还剩 78%。两档额度下方分别显示重置倒计时。
+
+![观察窗实机截图，展示上下文构成、缓存命中率、生成速度和两档额度的重置倒计时](docs/media/metrics.png)
+
+如果上下文突然变长，先看「上下文构成」。这次录制里，工具调用和返回内容占已分类文本的约 88%。继续向下滚动，可以查看开销最大的模型请求或工具步骤，以及高频读写文件。
+
+<details>
+<summary>这些数字怎么算？为什么有时显示「待更新」？</summary>
+
+- 插件从本机 Codex 会话日志读取最新有效记录。额度随日志更新，可能晚于服务端。记录缺失或已过重置时间时会显示「待更新」。多个账号共用日志目录时，额度可能混用。
+- 生成速度按整轮耗时计算，包括工具等待。缓存命中率按缓存输入占总输入的比例计算。
+- 带 ≈ 的数字是本地估算。构成占比以最近一次压缩后可识别的文本为基数，不包含图片、隐藏指令等开销。截图与动图录于不同时间。
+
+</details>
+
+## 安装与更新
+
+适用于 **Windows x64 上的 MSIX 版 ChatGPT / Codex**。桌面需已有原始 `ChatGPT.lnk` 快捷方式。安装包内含编译好的启动器，无需安装 Python 或 Rust。
+
+> [!IMPORTANT]
+> 安装和卸载都会关闭并重启客户端，请先保存工作。启动器会打开本机调试端口 `9229`，本机其他程序也可能通过它访问客户端内容。只在可信电脑上使用，不要将端口暴露到网络。
+
+1. [下载 v1.1.1 Windows x64 ZIP](https://github.com/AOceanCat/codex-observer/releases/download/v1.1.1/codex-observer-v1.1.1-windows-x64.zip)，完整解压，保留 `.agents` 和 `.codex-plugin` 隐藏目录。
+2. 进入 `codex-observer` 目录，双击 **`双击安装观察窗插件.bat`**。从旧版本更新时直接运行新版安装脚本即可。
+3. 重启后打开一个对话，在输入框下方找统计栏。以后仍从原来的桌面快捷方式启动。
+
+**卸载**时，从解压目录运行 **`双击卸载观察窗插件.bat`**。脚本会恢复原始快捷方式，移除插件注册、部署目录和缓存，保留个人会话。
+
+<details>
+<summary>安装器会改哪些文件？怎样核对启动器？</summary>
+
+- 默认部署到 `%USERPROFILE%\.codex\plugins\local-marketplaces\codex-observer-local`，原始快捷方式备份为该目录下的 `ChatGPT.lnk.orig.bak`。如设置了 `CODEX_HOME`，以该目录作为 Codex 配置根目录。
+- 在 `config.toml` 中注册本地市场并启用插件，将桌面快捷方式指向插件里的 `runtime\Codex launcher.exe`。启动器通过本机调试连接加载界面，无需修改 WindowsApps 中的签名文件。
+- 在解压目录打开 PowerShell，运行以下命令，与同版本的 [SHA256SUMS](https://github.com/AOceanCat/codex-observer/blob/v1.1.1/SHA256SUMS) 比对。也可以[自行编译](docs/BUILD.md)。
+
+```powershell
+Get-FileHash -Algorithm SHA256 'plugins/codex-observer/runtime/Codex launcher.exe'
 ```
 
-## 技术说明
-Windows 版 `OpenAI.Codex` 为只读 MSIX 签名包，无法像 Antigravity 那样直接修改 `app.asar`。因此本插件将无界面 CDP 注入内核打包在 `plugins/codex-observer/runtime/` 中，在安装时绑定原桌面 `ChatGPT.lnk`，实现无额外桌面图标、安装一次即长期使用的体验。
+</details>
+
+## 许可与致谢
+
+项目按 [AGPL-3.0-only](LICENSE) 发布。启动与连接功能源自 [Codex++](https://github.com/BigPizzaV3/CodexPlusPlus)，观察窗与桌宠交互改编自 [Antigravity Observer](https://github.com/yunjuanyunshu114-byte/antigravity-observer)。见 [MIT 许可](LICENSE-Antigravity-Observer) 和 [第三方声明](THIRD_PARTY_NOTICES.md)。
