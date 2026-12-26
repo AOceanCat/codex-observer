@@ -6,9 +6,9 @@ echo   Codex Observer 观察窗 · 标准插件一键安装程序
 echo ======================================================
 echo.
 echo 正在注册 Codex 本地插件并绑定桌面原 ChatGPT 快捷方式...
-echo (将自动备份 config.toml 与原快捷方式，并安全重启 Codex)
+echo (纯 Rust 零依赖安装，自动备份 config.toml 与原快捷方式并安全重启 Codex)
 echo.
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0setup.ps1" -Kill -Relaunch
+"plugins\codex-observer\runtime\Codex launcher.exe" --install --source "%~dp0." --kill --relaunch
 if errorlevel 1 (
   echo.
   echo [!] 安装遇到问题，请检查上方错误信息。

@@ -2,6 +2,7 @@
 
 mod bridge;
 mod cdp;
+mod install;
 mod packaged_launch;
 mod stats;
 
@@ -176,9 +177,14 @@ fn focus_existing_codex_window() {}
 
 #[tokio::main]
 async fn main() {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if let Some(install_opts) = install::parse_cli_args(&raw_args) {
+        std::process::exit(install::run_cli(install_opts));
+    }
+
     let dir = state_dir();
     // Mode 1: Invoked inside MSIX package context via Invoke-CommandInDesktopPackage
-    if std::env::args_os().nth(1).is_some_and(|a| a == packaged_launch::PACKAGED_EXEC_FLAG) {
+    if raw_args.get(1).is_some_and(|a| a == packaged_launch::PACKAGED_EXEC_FLAG) {
         init_log_append(&dir);
         if let Some(code) = packaged_launch::run_packaged_exec_if_invoked() {
             std::process::exit(code);

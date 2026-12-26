@@ -50,6 +50,10 @@ pub struct SessionStats {
     pub capacity: u64,
     pub five: Option<f64>,
     pub week: Option<f64>,
+    #[serde(skip)]
+    pub five_at: u64,
+    #[serde(skip)]
+    pub week_at: u64,
     pub stamp: Option<String>,
     pub thread_id: Option<String>,
 }
@@ -57,8 +61,8 @@ pub struct SessionStats {
 struct CachedFile {
     len: u64,
     mtime: SystemTime,
+    parser: RolloutParser,
     stats: SessionStats,
-    is_subagent: bool,
 }
 
 struct StatsCache {
@@ -122,15 +126,26 @@ pub fn read_stats(thread_id: Option<&str>) -> Option<SessionStats> {
     stats.fallback = thread_id.is_none_or(|x| x.trim().is_empty());
     if let Some(root) = codex_sessions_dir() {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+        if stats.five_reset.is_some_and(|r| r <= now) {
+            stats.five = None;
+            stats.five_reset = None;
+            stats.five_at = 0;
+        }
+        if stats.week_reset.is_some_and(|r| r <= now) {
+            stats.week = None;
+            stats.week_reset = None;
+            stats.week_at = 0;
+        }
         let [five, week] = global_quota_from(&files, now);
-        let active_at = stats.stamp.as_deref().and_then(parse_iso_ms).and_then(|x| u64::try_from(x).ok()).unwrap_or(0);
-        if five.reset > now && (stats.five.is_none() || five.at >= active_at) {
+        if five.reset > now && (stats.five.is_none() || five.at >= stats.five_at) {
             stats.five = Some(five.left);
             stats.five_reset = Some(five.reset);
+            stats.five_at = five.at;
         }
-        if week.reset > now && (stats.week.is_none() || week.at >= active_at) {
+        if week.reset > now && (stats.week.is_none() || week.at >= stats.week_at) {
             stats.week = Some(week.left);
             stats.week_reset = Some(week.reset);
+            stats.week_at = week.at;
         }
         let index = root.with_file_name("session_index.jsonl");
         let revision = fs::metadata(&index)
@@ -298,21 +313,33 @@ fn lookup_in(thread_id: Option<&str>, files: &[(PathBuf, SystemTime, u64)]) -> O
 }
 
 fn load_or_cache(path: &Path, len: u64, mtime: SystemTime) -> Option<(SessionStats, bool)> {
-    {
-        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut parser = {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = cache.by_path.get(path) {
             if entry.len == len && entry.mtime == mtime {
-                return Some((entry.stats.clone(), entry.is_subagent));
+                return Some((entry.stats.clone(), entry.parser.is_subagent));
             }
         }
-    }
+        cache
+            .by_path
+            .remove(path)
+            .map(|e| e.parser)
+            .unwrap_or_default()
+    };
 
-    let (stats, is_subagent) = parse_rollout_file(path)?;
+    parser.update(path, len, mtime)?;
+    let stats = parser.snapshot();
+    let is_subagent = parser.is_subagent;
     {
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         // Bound retained parsed sessions when browsing long histories.
         if cache.by_path.len() >= 64 && !cache.by_path.contains_key(path) {
-            if let Some(old) = cache.by_path.iter().min_by_key(|(_, f)| f.mtime).map(|(p,_)| p.clone()) {
+            if let Some(old) = cache
+                .by_path
+                .iter()
+                .min_by_key(|(_, f)| f.mtime)
+                .map(|(p, _)| p.clone())
+            {
                 cache.by_path.remove(&old);
             }
         }
@@ -321,8 +348,8 @@ fn load_or_cache(path: &Path, len: u64, mtime: SystemTime) -> Option<(SessionSta
             CachedFile {
                 len,
                 mtime,
+                parser,
                 stats: stats.clone(),
-                is_subagent,
             },
         );
     }
@@ -392,41 +419,170 @@ fn payload_tokens(v: &Value) -> u64 {
         _ => 0,
     }
 }
-pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
-    let file = File::open(path).ok()?;
-    let reader = BufReader::new(file);
+#[derive(Clone, Default)]
+struct RolloutParser {
+    offset: u64,
+    len: u64,
+    mtime: Option<SystemTime>,
+    trailing_line: Option<String>,
+    stats: SessionStats,
+    is_subagent: bool,
+    last_total_tokens: u64,
+    current_output_tokens: u64,
+    turn_start_output: Option<u64>,
+    turn_start_ts_ms: Option<i64>,
+    tools: HashMap<String, u64>,
+    files: HashMap<String, u64>,
+    skills: HashMap<String, u64>,
+    start: u64,
+    baseline: [Option<f64>; 2],
+    resets: [Option<u64>; 2],
+    calls: HashMap<String, (usize, usize, String, u64, Vec<(String, bool)>)>,
+    requests: std::collections::HashSet<String>,
+    request_output: u64,
+    compact_ids: std::collections::HashSet<String>,
+    has_activity: bool,
+    has_boundary: bool,
+    step: u64,
+}
 
-    let mut stats = SessionStats::default();
-    let mut is_subagent = false;
-    let mut last_total_tokens: u64 = 0;
-    let mut current_output_tokens: u64 = 0;
-    let mut turn_start_output: Option<u64> = None;
-    let mut turn_start_ts_ms: Option<i64> = None;
-
-    let mut tools = HashMap::new();
-    let mut files = HashMap::new();
-    let mut skills = HashMap::new();
-    let mut start = 0;
-    let mut baseline = [None, None];
-    let mut resets = [None, None];
-    let mut calls: HashMap<String, (usize, usize, String, u64, Vec<(String, bool)>)> =
-        HashMap::new();
-    let mut requests = std::collections::HashSet::new();
-    let mut request_output = 0u64;
-    let mut compact_ids = std::collections::HashSet::<String>::new();
-    let mut has_activity = false;
-    let mut has_boundary = false;
-    let mut step = 0u64;
-    for line in reader.lines() {
-        let Ok(line) = line else {
-            continue;
-        };
-        if line.trim().is_empty() {
-            continue;
+impl RolloutParser {
+    fn update(&mut self, path: &Path, len: u64, mtime: SystemTime) -> Option<()> {
+        if len < self.len || (len == self.len && self.mtime.is_some_and(|m| m != mtime)) {
+            *self = Self::default();
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
-            continue;
+        let mut file = File::open(path).ok()?;
+        file.seek(SeekFrom::Start(self.offset)).ok()?;
+        let capped = std::io::Read::take(file, len.saturating_sub(self.offset));
+        let mut reader = BufReader::new(capped);
+        let mut buf = Vec::new();
+        self.trailing_line = None;
+        loop {
+            buf.clear();
+            let n = match reader.read_until(b'\n', &mut buf) {
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if n == 0 {
+                break;
+            }
+            let ended_nl = buf.last() == Some(&b'\n');
+            if let Ok(text) = std::str::from_utf8(&buf) {
+                if ended_nl {
+                    self.offset += n as u64;
+                    self.parse_line(text);
+                } else {
+                    self.trailing_line = Some(text.to_owned());
+                }
+            } else if ended_nl {
+                self.offset += n as u64;
+            }
+        }
+        self.len = len;
+        self.mtime = Some(mtime);
+        Some(())
+    }
+
+    fn snapshot(&self) -> SessionStats {
+        let mut owned;
+        let p = if let Some(ref tail) = self.trailing_line {
+            owned = self.clone();
+            owned.trailing_line = None;
+            owned.parse_line(tail);
+            &owned
+        } else {
+            self
         };
+        let mut stats = p.stats.clone();
+        // If a turn is currently in progress, estimate live speed
+        if let (Some(start_out), Some(start_ts), Some(last_stamp)) =
+            (p.turn_start_output, p.turn_start_ts_ms, &stats.stamp)
+        {
+            let delta_out = p.current_output_tokens.saturating_sub(start_out).max(p.request_output);
+            if delta_out > 0 {
+                if let Some(end_ts) = parse_iso_ms(last_stamp) {
+                    let diff = end_ts - start_ts;
+                    if diff > 0 {
+                        let spd = (delta_out as f64) / (diff as f64 / 1000.0);
+                        stats.speed = Some((spd * 10.0).round() / 10.0);
+                    }
+                }
+            }
+        }
+        let mut references: HashMap<String, (u64, u64, u64)> = HashMap::new();
+        for (_, _, tool, cost, refs) in p.calls.values() {
+            let label = format!(
+                "[{}] {}",
+                tool,
+                refs.first().map(|x| x.0.as_str()).unwrap_or("")
+            );
+            stats.operations.push((label, *cost));
+            for (file, write) in refs {
+                let entry = references.entry(file.clone()).or_default();
+                if *write {
+                    entry.1 += 1
+                } else {
+                    entry.0 += 1
+                }
+                entry.2 += *cost / refs.len() as u64;
+            }
+        }
+        stats
+            .operations
+            .sort_by_key(|x| (std::cmp::Reverse(x.1), x.0.clone()));
+        stats.operations.truncate(5);
+        stats.references = references
+            .into_iter()
+            .map(|(f, (r, w, b))| (f, r, w, b))
+            .collect();
+        stats.references.sort_by_key(|x| {
+            (
+                std::cmp::Reverse(x.1 + x.2),
+                std::cmp::Reverse(x.3),
+                x.0.clone(),
+            )
+        });
+        stats.references.truncate(5);
+        stats.turn_tokens = stats.total.saturating_sub(p.start);
+        fn rank(map: &HashMap<String, u64>) -> Vec<(String, u64)> {
+            let mut v: Vec<_> = map.iter().map(|(k, v)| (k.clone(), *v)).collect();
+            v.sort_by_key(|x| (std::cmp::Reverse(x.1), x.0.clone()));
+            v.truncate(30);
+            v
+        }
+        stats.tools = rank(&p.tools);
+        stats.files = rank(&p.files);
+        stats.skills = rank(&p.skills);
+        stats
+    }
+
+    fn parse_line(&mut self, line: &str) {
+        let stats = &mut self.stats;
+        let is_subagent = &mut self.is_subagent;
+        let last_total_tokens = &mut self.last_total_tokens;
+        let current_output_tokens = &mut self.current_output_tokens;
+        let turn_start_output = &mut self.turn_start_output;
+        let turn_start_ts_ms = &mut self.turn_start_ts_ms;
+        let tools = &mut self.tools;
+        let files = &mut self.files;
+        let skills = &mut self.skills;
+        let start = &mut self.start;
+        let baseline = &mut self.baseline;
+        let resets = &mut self.resets;
+        let calls = &mut self.calls;
+        let requests = &mut self.requests;
+        let request_output = &mut self.request_output;
+        let compact_ids = &mut self.compact_ids;
+        let has_activity = &mut self.has_activity;
+        let has_boundary = &mut self.has_boundary;
+        let step = &mut self.step;
+        {
+            if line.trim().is_empty() {
+                return;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                return;
+            };
 
         let ts = v.get("timestamp").and_then(Value::as_str);
         if let Some(t) = ts {
@@ -439,9 +595,9 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
         if top_type == "compacted" || (top_type == "response_item" && kind == "compaction") {
             // A leading summary can be inherited from a different session.
             let id = payload.and_then(|p|p["compaction_response_id"].as_str().or_else(||p["id"].as_str()));
-            if id.filter(|v| !v.is_empty()).is_some_and(|v| !compact_ids.insert(v.to_owned())) { continue; }
-            if has_activity && !has_boundary { stats.compactions += 1; }
-            has_boundary = true;
+            if id.filter(|v| !v.is_empty()).is_some_and(|v| !compact_ids.insert(v.to_owned())) { return; }
+            if *has_activity && !*has_boundary { stats.compactions += 1; }
+            *has_boundary = true;
             stats.parts = [0; 8];
             if let Some(p) = payload {
                 if let Some(items) = p["replacement_history"].as_array().filter(|a| !a.is_empty()) {
@@ -481,37 +637,37 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
                     stats.parts[7] = payload_tokens(&p["message"]);
                 }
             }
-            continue;
+            return;
         }
         if (top_type == "event_msg" && matches!(kind,"task_started"|"user_message"|"agent_message"))
             || (top_type == "response_item" && matches!(kind,"message"|"function_call"|"custom_tool_call")) {
-            has_activity = true;
-            has_boundary = false;
+            *has_activity = true;
+            *has_boundary = false;
         }
         if top_type == "token_usage_record" {
             if let Some(p) = payload {
                 if let Some(id) = p["response_id"].as_str().filter(|x| !x.is_empty()) {
                     if !requests.insert(id.to_owned()) {
-                        continue;
+                        return;
                     }
                 }
                 let u = &p["usage"];
                 if turn_start_output.is_some() {
-                    request_output = request_output.saturating_add(u["output_tokens"].as_u64().unwrap_or(0));
+                    *request_output = request_output.saturating_add(u["output_tokens"].as_u64().unwrap_or(0));
                 }
                 if let Some(total) = u["total_tokens"].as_u64().filter(|v| *v > 0) {
-                    step += 1;
+                    *step += 1;
                     let input = u["input_tokens"].as_u64().unwrap_or(0);
                     let output = u["output_tokens"].as_u64().unwrap_or(0);
                     stats.last_input = Some(input);
                     stats
                         .request_top
-                        .push((step, stats.turns, total, input, output));
+                        .push((*step, stats.turns, total, input, output));
                     stats.request_top.sort_by_key(|x| std::cmp::Reverse(x.2));
                     stats.request_top.truncate(5);
                 }
             }
-            continue;
+            return;
         }
 
         if top_type == "session_meta" {
@@ -522,10 +678,10 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
                 if p["source"].get("subagent").is_some_and(|v| !v.is_null()) || p.get("parent_thread_id")
                     .is_some_and(|pv| !pv.is_null() && pv.as_str().is_some_and(|s| !s.is_empty()))
                 {
-                    is_subagent = true;
+                    *is_subagent = true;
                 }
             }
-            continue;
+            return;
         }
 
         if let Some(p) = payload {
@@ -550,7 +706,7 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
                     | "custom_tool_call"
                     | "custom_tool_call_output"
                     | "web_search_call" => 1,
-                    _ => continue,
+                    _ => return,
                 };
 
                 let tokens = payload_tokens(p) + text_tokens(p["name"].as_str().unwrap_or(""));
@@ -738,10 +894,10 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
             }
         }
         if top_type != "event_msg" {
-            continue;
+            return;
         }
         let Some(p) = payload else {
-            continue;
+            return;
         };
         let ptype = p.get("type").and_then(Value::as_str).unwrap_or("");
 
@@ -760,16 +916,16 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
             "task_started" => {
                 stats.state = "busy";
                 stats.turns += 1;
-                start = stats.total;
-                baseline = [stats.five, stats.week];
-                resets = [stats.five_reset, stats.week_reset];
+                *start = stats.total;
+                *baseline = [stats.five, stats.week];
+                *resets = [stats.five_reset, stats.week_reset];
                 stats.delta = [None, None];
                 stats.previous_speed = stats.speed.take();
-                request_output = 0;
+                *request_output = 0;
                 stats.ttft = None;
                 stats.completed_at = None;
-                turn_start_output = Some(current_output_tokens);
-                turn_start_ts_ms = ts.and_then(parse_iso_ms);
+                *turn_start_output = Some(*current_output_tokens);
+                *turn_start_ts_ms = ts.and_then(parse_iso_ms);
             }
             "token_count" => {
                 if let Some(info) = p.get("info") {
@@ -791,14 +947,14 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
                             .and_then(Value::as_u64)
                             .unwrap_or(0);
 
-                        if total > last_total_tokens {
+                        if total > *last_total_tokens {
                             stats.steps += 1;
                             stats
                                 .heavy
-                                .push((stats.steps, stats.turns, total - last_total_tokens));
+                                .push((stats.steps, stats.turns, total - *last_total_tokens));
                             stats.heavy.sort_by_key(|x| std::cmp::Reverse(x.2));
                             stats.heavy.truncate(5);
-                            last_total_tokens = total;
+                            *last_total_tokens = total;
                         }
                         if total > 0 {
                             stats.total = total;
@@ -807,7 +963,7 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
                             stats.output = output;
                             stats.reasoning =
                                 total_u["reasoning_output_tokens"].as_u64().unwrap_or(0);
-                            current_output_tokens = output;
+                            *current_output_tokens = output;
                         }
                     }
 
@@ -845,8 +1001,12 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
 
                 let rl = &p["rate_limits"];
                 if rl["limit_id"].as_str().is_some_and(|id| id != "codex") {
-                    continue;
+                    return;
                 }
+                let event_at = ts
+                    .and_then(parse_iso_ms)
+                    .and_then(|x| u64::try_from(x).ok())
+                    .unwrap_or(0);
                 let before = (stats.five, stats.week, stats.five_reset, stats.week_reset);
                 for k in ["primary", "secondary"] {
                     let q = &rl[k];
@@ -860,10 +1020,12 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
                         Some(300) => {
                             stats.five = left;
                             stats.five_reset = reset;
+                            stats.five_at = event_at;
                         }
                         Some(10080) => {
                             stats.week = left;
                             stats.week_reset = reset;
+                            stats.week_at = event_at;
                         }
                         _ => continue,
                     }
@@ -895,18 +1057,18 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
             }
             "turn_aborted" => {
                 stats.state = "aborted";
-                turn_start_output = None;
-                turn_start_ts_ms = None;
+                *turn_start_output = None;
+                *turn_start_ts_ms = None;
             }
             "task_complete" => {
                 stats.state = "complete";
                 stats.completed_at = ts.map(str::to_owned);
                 if let Some(start_out) = turn_start_output.take() {
-                    let delta_out = current_output_tokens.saturating_sub(start_out).max(request_output);
+                    let delta_out = current_output_tokens.saturating_sub(start_out).max(*request_output);
                     stats.ttft = p["time_to_first_token_ms"].as_u64();
                     let dur_ms = p.get("duration_ms").and_then(Value::as_u64).filter(|ms| *ms > 0).or_else(|| {
                         let end = ts.and_then(parse_iso_ms)?;
-                        let start = turn_start_ts_ms?;
+                        let start = *turn_start_ts_ms.as_ref()?;
                         let diff = end - start;
                         (diff > 0).then_some(diff as u64)
                     });
@@ -917,73 +1079,21 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
                         }
                     }
                 }
-                turn_start_ts_ms = None;
+                *turn_start_ts_ms = None;
             }
             _ => {}
         }
-    }
-
-    // If a turn is currently in progress, estimate live speed
-    if let (Some(start_out), Some(start_ts), Some(last_stamp)) =
-        (turn_start_output, turn_start_ts_ms, &stats.stamp)
-    {
-        let delta_out = current_output_tokens.saturating_sub(start_out).max(request_output);
-        if delta_out > 0 {
-            if let Some(end_ts) = parse_iso_ms(last_stamp) {
-                let diff = end_ts - start_ts;
-                if diff > 0 {
-                    let spd = (delta_out as f64) / (diff as f64 / 1000.0);
-                    stats.speed = Some((spd * 10.0).round() / 10.0);
-                }
-            }
         }
     }
+}
 
-    let mut references: HashMap<String, (u64, u64, u64)> = HashMap::new();
-    for (_, _, tool, cost, refs) in calls.into_values() {
-        let label = format!(
-            "[{}] {}",
-            tool,
-            refs.first().map(|x| x.0.as_str()).unwrap_or("")
-        );
-        stats.operations.push((label, cost));
-        for (file, write) in &refs {
-            let entry = references.entry(file.clone()).or_default();
-            if *write {
-                entry.1 += 1
-            } else {
-                entry.0 += 1
-            }
-            entry.2 += cost / refs.len() as u64;
-        }
-    }
-    stats
-        .operations
-        .sort_by_key(|x| (std::cmp::Reverse(x.1), x.0.clone()));
-    stats.operations.truncate(5);
-    stats.references = references
-        .into_iter()
-        .map(|(f, (r, w, b))| (f, r, w, b))
-        .collect();
-    stats.references.sort_by_key(|x| {
-        (
-            std::cmp::Reverse(x.1 + x.2),
-            std::cmp::Reverse(x.3),
-            x.0.clone(),
-        )
-    });
-    stats.references.truncate(5);
-    stats.turn_tokens = stats.total.saturating_sub(start);
-    fn rank(map: HashMap<String, u64>) -> Vec<(String, u64)> {
-        let mut v: Vec<_> = map.into_iter().collect();
-        v.sort_by_key(|x| (std::cmp::Reverse(x.1), x.0.clone()));
-        v.truncate(30);
-        v
-    }
-    stats.tools = rank(tools);
-    stats.files = rank(files);
-    stats.skills = rank(skills);
-    Some((stats, is_subagent))
+#[cfg(test)]
+pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut parser = RolloutParser::default();
+    parser.update(path, meta.len(), mtime)?;
+    Some((parser.snapshot(), parser.is_subagent))
 }
 
 fn parse_iso_ms(s: &str) -> Option<i64> {
@@ -1359,4 +1469,82 @@ fn qa_replacement_history_and_rule_classification() {
     assert!(s.parts[7] > 2, "assistant mentioning <INSTRUCTIONS> should stay in parts[7]");
     assert_eq!(s.files[0].0, "main.rs");
     assert_eq!(s.activity[0][0], 1, "exec_command reading main.rs should classify as read");
+}
+
+#[test]
+fn qa_incremental_matches_full_parse() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("observer-inc-{}.jsonl", std::process::id()));
+    let lines = [
+        r#"{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"inc-test"}}"#,
+        r#"{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"task_started"}}"#,
+        r#"{"timestamp":"2026-01-01T00:00:02Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello world"}]}}"#,
+        r#"{"timestamp":"2026-01-01T00:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":50,"output_tokens":30,"total_tokens":130},"last_token_usage":{"total_tokens":130},"model_context_window":1000}}}"#,
+        r#"{"timestamp":"2026-01-01T00:00:04Z","type":"event_msg","payload":{"type":"task_complete","duration_ms":2000}}"#,
+    ];
+    let mut parser = RolloutParser::default();
+    let mut written = String::new();
+    for (idx, l) in lines.iter().enumerate() {
+        written.push_str(l);
+        if idx < lines.len() - 1 {
+            written.push('\n');
+        }
+        fs::write(&path, &written).unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        parser.update(&path, meta.len(), meta.modified().unwrap()).unwrap();
+    }
+    // Also test a mid-line flush followed by completion
+    let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    write!(f, "\n{{\"timestamp\":\"2026-01-01T00:00:05Z\",\"type\":\"event_msg\"").unwrap();
+    drop(f);
+    let meta = fs::metadata(&path).unwrap();
+    parser.update(&path, meta.len(), meta.modified().unwrap()).unwrap();
+    let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(f, ",\"payload\":{{\"type\":\"task_started\"}}}}").unwrap();
+    drop(f);
+    let meta = fs::metadata(&path).unwrap();
+    parser.update(&path, meta.len(), meta.modified().unwrap()).unwrap();
+
+    let inc = parser.snapshot();
+    let (full, full_sub) = parse_rollout_file(&path).unwrap();
+    fs::remove_file(&path).unwrap();
+
+    assert_eq!(parser.is_subagent, full_sub);
+    assert_eq!(serde_json::to_value(&inc).unwrap(), serde_json::to_value(&full).unwrap());
+}
+
+#[test]
+fn qa_global_quota_not_blocked_by_active_message_stamp() {
+    let dir = std::env::temp_dir().join(format!("observer-qmerge-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let f1 = dir.join("rollout-2026-01-01T00-00-00-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.jsonl");
+    let f2 = dir.join("rollout-2026-01-01T00-00-00-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb.jsonl");
+    fs::write(
+        &f1,
+        r#"{"timestamp":"1970-01-01T00:00:10Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"window_minutes":300,"used_percent":10,"resets_at":500}}}}
+{"timestamp":"1970-01-01T00:00:50Z","type":"event_msg","payload":{"type":"task_started"}}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &f2,
+        r#"{"timestamp":"1970-01-01T00:00:20Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"window_minutes":300,"used_percent":35,"resets_at":500}}}}
+"#,
+    )
+    .unwrap();
+
+    let (mut active, _) = parse_rollout_file(&f1).unwrap();
+    let files = vec![
+        (f1.clone(), SystemTime::now(), fs::metadata(&f1).unwrap().len()),
+        (f2.clone(), SystemTime::now(), fs::metadata(&f2).unwrap().len()),
+    ];
+    let now = 30u64;
+    let [five, _] = global_quota_from(&files, now);
+    if five.reset > now && (active.five.is_none() || five.at >= active.five_at) {
+        active.five = Some(five.left);
+        active.five_at = five.at;
+    }
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(active.five, Some(65.0));
 }

@@ -6,7 +6,7 @@ Windows x64 · Codex 本地插件 · AGPL-3.0-only
 
 ## 下载与准备
 
-选择 **Code → Download ZIP**，完整解压后进入含 setup.ps1 的目录。请保留 .agents 和 .codex-plugin 隐藏目录。仅支持本项目适配的 Windows MSIX 版 ChatGPT / Codex。请先准备好桌面 ChatGPT.lnk 和 Python 3.11 或更高版本，确保 python 命令可用。
+选择 **Code → Download ZIP**，完整解压后进入含 `双击安装观察窗插件.bat` 的目录。请保留 `.agents` 和 `.codex-plugin` 隐藏目录。仅支持本项目适配的 Windows MSIX 版 ChatGPT / Codex，请先确保桌面存在 `ChatGPT.lnk`。安装与卸载已内置为纯 Rust 零依赖实现，**不再需要 Python**。
 
 > **安装前请保存工作。** 安装和卸载脚本会关闭并重启桌面客户端，修改本地 Codex 配置及桌面快捷方式。此项目为非官方社区工具，包含预编译的 Windows 程序，使用本机调试端口 9229 加载界面。本机其他程序也可能通过该端口访问客户端内容。请仅在可信电脑上使用，不要将端口暴露到网络。可按[构建说明](docs/BUILD.md)自行编译。
 

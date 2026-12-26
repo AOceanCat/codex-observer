@@ -100,7 +100,371 @@ fn powershell_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+// === Pure-Rust MSIX discovery helpers ===
+
+fn parse_package_version(full_name: &str) -> Option<(u32, u32, u32, u32)> {
+    // OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0
+    let rest = full_name.split_once('_')?.1;
+    let ver_str = rest.split('_').next()?;
+    let mut nums = ver_str.split('.').map(|p| p.parse::<u32>().ok());
+    Some((nums.next()??, nums.next()??, nums.next()??, nums.next()??))
+}
+
+pub fn derive_pfn_from_full_name(full_name: &str) -> Option<String> {
+    let (pkg_name, rest) = full_name.split_once('_')?;
+    let (_, publisher_id) = rest.rsplit_once("__")?;
+    if pkg_name.is_empty() || publisher_id.is_empty() {
+        return None;
+    }
+    Some(format!("{pkg_name}_{publisher_id}"))
+}
+
+pub fn parse_appx_manifest_application(xml: &str) -> Option<(String, String)> {
+    let mut first_app: Option<(String, String)> = None;
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<Application") {
+        let after_tag = &rest[pos + "<Application".len()..];
+        let next_ch = after_tag.chars().next();
+        if !matches!(next_ch, Some(' ' | '\t' | '\r' | '\n')) {
+            rest = after_tag;
+            continue;
+        }
+        let end = after_tag.find('>')?;
+        let attrs = &after_tag[..end];
+        rest = &after_tag[end + 1..];
+
+        let id = extract_xml_attr(attrs, "Id");
+        let exe = extract_xml_attr(attrs, "Executable");
+        if let (Some(id), Some(exe)) = (id, exe) {
+            if id == "App" {
+                return Some((id, exe));
+            }
+            if first_app.is_none() {
+                first_app = Some((id, exe));
+            }
+        }
+    }
+    first_app
+}
+
+fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
+    let mut cur = attrs;
+    while let Some(idx) = cur.find(name) {
+        let before_ok = idx == 0
+            || cur[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace());
+        let after = &cur[idx + name.len()..];
+        let after_trim = after.trim_start();
+        if before_ok && let Some(after_eq) = after_trim.strip_prefix('=') {
+            let val_part = after_eq.trim_start();
+            let quote = val_part.chars().next()?;
+            if quote == '"' || quote == '\'' {
+                let inner = &val_part[quote.len_utf8()..];
+                let end = inner.find(quote)?;
+                return Some(inner[..end].to_string());
+            }
+        }
+        cur = after;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn discover_codex_msix_registry() -> Option<CodexInstall> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            sub_key: *const u16,
+            options: u32,
+            sam: u32,
+            result: *mut isize,
+        ) -> i32;
+        fn RegEnumKeyExW(
+            hkey: isize,
+            index: u32,
+            name: *mut u16,
+            name_len: *mut u32,
+            reserved: *mut u32,
+            class: *mut u16,
+            class_len: *mut u32,
+            last_write: *mut u64,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: *mut u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    const HKEY_CURRENT_USER: isize = -2147483647;
+    const KEY_READ: u32 = 0x20019;
+    const ERROR_SUCCESS: i32 = 0;
+
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    let base_sub = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages";
+    let base_w = wide(base_sub);
+    let mut hbase: isize = 0;
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, base_w.as_ptr(), 0, KEY_READ, &mut hbase) }
+        != ERROR_SUCCESS
+    {
+        return None;
+    }
+
+    let mut best: Option<((u32, u32, u32, u32), String)> = None;
+    let mut index: u32 = 0;
+    loop {
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let rc = unsafe {
+            RegEnumKeyExW(
+                hbase,
+                index,
+                buf.as_mut_ptr(),
+                &mut len,
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            break;
+        }
+        index += 1;
+        let name = String::from_utf16_lossy(&buf[..len as usize]);
+        if name.starts_with("OpenAI.Codex_") {
+            if let Some(ver) = parse_package_version(&name) {
+                if best.as_ref().is_none_or(|(bver, _)| ver > *bver) {
+                    best = Some((ver, name));
+                }
+            }
+        }
+    }
+
+    let (_, full_name) = match best {
+        Some(v) => v,
+        None => {
+            unsafe { RegCloseKey(hbase) };
+            return None;
+        }
+    };
+
+    let pkg_w = wide(&full_name);
+    let mut hpkg: isize = 0;
+    let open_rc = unsafe { RegOpenKeyExW(hbase, pkg_w.as_ptr(), 0, KEY_READ, &mut hpkg) };
+    unsafe { RegCloseKey(hbase) };
+    if open_rc != ERROR_SUCCESS {
+        return None;
+    }
+
+    let val_name = wide("PackageRootFolder");
+    let mut val_type: u32 = 0;
+    let mut data_len: u32 = 0;
+    let q1 = unsafe {
+        RegQueryValueExW(
+            hpkg,
+            val_name.as_ptr(),
+            core::ptr::null_mut(),
+            &mut val_type,
+            core::ptr::null_mut(),
+            &mut data_len,
+        )
+    };
+    if q1 != ERROR_SUCCESS || data_len == 0 {
+        unsafe { RegCloseKey(hpkg) };
+        return None;
+    }
+    let mut data = vec![0u8; data_len as usize];
+    let q2 = unsafe {
+        RegQueryValueExW(
+            hpkg,
+            val_name.as_ptr(),
+            core::ptr::null_mut(),
+            &mut val_type,
+            data.as_mut_ptr(),
+            &mut data_len,
+        )
+    };
+    unsafe { RegCloseKey(hpkg) };
+    if q2 != ERROR_SUCCESS {
+        return None;
+    }
+
+    let u16s: Vec<u16> = data[..data_len as usize]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&c| c != 0)
+        .collect();
+    let root_str = String::from_utf16_lossy(&u16s);
+    let root = PathBuf::from(root_str);
+    let manifest_path = root.join("AppxManifest.xml");
+    let xml = fs::read_to_string(&manifest_path).ok()?;
+    let (app_id, exe_rel) = parse_appx_manifest_application(&xml)?;
+    let exe_path = root.join(exe_rel.replace('/', "\\"));
+    if !exe_path.exists() {
+        return None;
+    }
+    Some(CodexInstall {
+        package_family_name: derive_pfn_from_full_name(&full_name),
+        app_id: Some(app_id),
+        executable: exe_path,
+    })
+}
+
+#[cfg(not(windows))]
+fn discover_codex_msix_registry() -> Option<CodexInstall> {
+    None
+}
+
+// === Pure Win32 process enumeration & termination ===
+
+#[cfg(windows)]
+pub fn find_processes_matching<F>(mut predicate: F) -> Vec<u32>
+where
+    F: FnMut(&str, &str) -> bool,
+{
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, th32_pid: u32) -> isize;
+        fn Process32FirstW(snap: isize, pe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(snap: isize, pe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn QueryFullProcessImageNameW(
+            process: isize,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    let mut matched = Vec::new();
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap == 0 {
+        return matched;
+    }
+
+    let mut pe: ProcessEntry32W = unsafe { core::mem::zeroed() };
+    pe.dw_size = core::mem::size_of::<ProcessEntry32W>() as u32;
+
+    if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
+        loop {
+            let name_len = pe
+                .sz_exe_file
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(pe.sz_exe_file.len());
+            let exe_name = String::from_utf16_lossy(&pe.sz_exe_file[..name_len]);
+
+            let mut full_path = String::new();
+            if pe.th32_process_id != 0 {
+                let h = unsafe {
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pe.th32_process_id)
+                };
+                if h != 0 {
+                    let mut buf = [0u16; 1024];
+                    let mut len = buf.len() as u32;
+                    if unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) } != 0
+                    {
+                        full_path = String::from_utf16_lossy(&buf[..len as usize]);
+                    }
+                    unsafe { CloseHandle(h) };
+                }
+            }
+
+            if predicate(&exe_name, &full_path) {
+                matched.push(pe.th32_process_id);
+            }
+
+            if unsafe { Process32NextW(snap, &mut pe) } == 0 {
+                break;
+            }
+        }
+    }
+
+    unsafe { CloseHandle(snap) };
+    matched
+}
+
+#[cfg(not(windows))]
+pub fn find_processes_matching<F>(_predicate: F) -> Vec<u32>
+where
+    F: FnMut(&str, &str) -> bool,
+{
+    Vec::new()
+}
+
+#[cfg(windows)]
+pub fn terminate_processes_matching<F>(predicate: F)
+where
+    F: FnMut(&str, &str) -> bool,
+{
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn TerminateProcess(process: isize, exit_code: u32) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    let me = std::process::id();
+    for pid in find_processes_matching(predicate) {
+        if pid == 0 || pid == me {
+            continue;
+        }
+        let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if h != 0 {
+            unsafe {
+                let _ = TerminateProcess(h, 1);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn terminate_processes_matching<F>(_predicate: F)
+where
+    F: FnMut(&str, &str) -> bool,
+{
+}
+
 pub fn discover_codex_install() -> Result<CodexInstall> {
+    // Fast pure-Rust registry + AppxManifest.xml discovery (< 5 ms, zero PowerShell).
+    if let Some(found) = discover_codex_msix_registry() {
+        return Ok(found);
+    }
+
+    // Fallback: PowerShell Get-AppxPackage
     let script = r#"
 $ErrorActionPreference = 'Stop'
 $pkg = Get-AppxPackage OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1
@@ -172,86 +536,45 @@ if ($pkg) {
 }
 
 pub fn terminate_existing_codex(install: &CodexInstall) {
-    let exe_stem = install
+    let exe_file = install
         .executable
-        .file_stem()
+        .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("ChatGPT");
-    let script = format!(
-        r#"
-$ErrorActionPreference = 'SilentlyContinue'
-$names = @('codex', {})
-foreach ($n in $names) {{
-    Get-Process -Name $n -ErrorAction SilentlyContinue | Where-Object {{
-        -not $_.Path -or $_.Path -like '*OpenAI.Codex*' -or $_.Name -eq 'codex'
-    }} | Stop-Process -Force -ErrorAction SilentlyContinue
-}}
-"#,
-        powershell_literal(exe_stem)
-    );
-    let _ = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .unwrap_or("ChatGPT.exe")
+        .to_ascii_lowercase();
+
+    terminate_processes_matching(|name, path| {
+        let n = name.to_ascii_lowercase();
+        let p = path.to_ascii_lowercase();
+        if n == "codex.exe" {
+            return p.is_empty() || p.contains("openai.codex");
+        }
+        n == exe_file && (p.is_empty() || p.contains("openai.codex"))
+    });
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(250));
-        let check = hidden_command("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &format!(
-                    "@(Get-Process -Name {} -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -like '*OpenAI.Codex*' }}).Count",
-                    powershell_literal(exe_stem)
-                ),
-            ])
-            .output();
-        if let Ok(out) = check {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if s == "0" || s.is_empty() {
-                break;
-            }
-        } else {
+        std::thread::sleep(Duration::from_millis(150));
+        if !is_codex_desktop_running(install) {
             break;
         }
     }
 }
 
 pub fn is_codex_desktop_running(install: &CodexInstall) -> bool {
-    let exe_stem = install
+    let exe_file = install
         .executable
-        .file_stem()
+        .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("ChatGPT");
-    let output = hidden_command("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &format!(
-                "@(Get-Process -Name {} -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -like '*OpenAI.Codex*' }}).Count",
-                powershell_literal(exe_stem)
-            ),
-        ])
-        .output();
-    match output {
-        Ok(out) => {
-            let count = String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .parse::<u32>()
-                .unwrap_or(0);
-            count > 0
-        }
-        Err(_) => false,
-    }
+        .unwrap_or("ChatGPT.exe")
+        .to_ascii_lowercase();
+
+    !find_processes_matching(|name, path| {
+        let n = name.to_ascii_lowercase();
+        let p = path.to_ascii_lowercase();
+        n == exe_file && p.contains("openai.codex")
+    })
+    .is_empty()
 }
 
 pub fn build_activation_script(
@@ -409,5 +732,37 @@ mod tests {
         assert!(script.contains("Invoke-CommandInDesktopPackage"));
         assert!(script.contains("o''neil"));
         assert!(script.contains("PORT_READY=9229"));
+    }
+
+    #[test]
+    fn derives_pfn_and_parses_appx_manifest() {
+        assert_eq!(
+            derive_pfn_from_full_name("OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0").as_deref(),
+            Some("OpenAI.Codex_2p2nqsd0c76g0")
+        );
+        let xml = r#"
+<Package>
+  <Applications>
+    <Application Id="Other" Executable="app/other.exe" />
+    <Application Id="App" Executable="app/ChatGPT.exe" />
+  </Applications>
+</Package>"#;
+        assert_eq!(
+            parse_appx_manifest_application(xml),
+            Some(("App".to_string(), "app/ChatGPT.exe".to_string()))
+        );
+        assert_eq!(
+            parse_package_version("OpenAI.Codex_26.1218.6710.0_x64__2p2nqsd0c76g0"),
+            Some((26, 1218, 6710, 0))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registry_discovers_local_codex_if_installed() {
+        if let Some(install) = discover_codex_msix_registry() {
+            assert!(install.executable.exists());
+            assert!(install.package_family_name.is_some());
+        }
     }
 }
