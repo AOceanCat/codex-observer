@@ -425,26 +425,38 @@ where
 }
 
 #[cfg(windows)]
-pub fn terminate_processes_matching<F>(predicate: F)
+pub fn terminate_processes_matching<F>(mut predicate: F)
 where
     F: FnMut(&str, &str) -> bool,
 {
     unsafe extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
         fn TerminateProcess(process: isize, exit_code: u32) -> i32;
+        fn QueryFullProcessImageNameW(h: isize, flags: u32, buf: *mut u16, size: *mut u32) -> i32;
         fn CloseHandle(handle: isize) -> i32;
     }
 
     const PROCESS_TERMINATE: u32 = 0x0001;
     let me = std::process::id();
-    for pid in find_processes_matching(predicate) {
+    for pid in find_processes_matching(&mut predicate) {
         if pid == 0 || pid == me {
             continue;
         }
-        let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        let h = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if h != 0 {
             unsafe {
-                let _ = TerminateProcess(h, 1);
+                // A PID can be reused between enumeration and opening this handle.
+                let mut buf = [0u16; 1024];
+                let mut len = buf.len() as u32;
+                if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
+                    let path = String::from_utf16_lossy(&buf[..len as usize]);
+                    if let Some((_, name)) = path.rsplit_once('\\')
+                        && predicate(name, &path)
+                    {
+                        let _ = TerminateProcess(h, 1);
+                    }
+                }
                 let _ = CloseHandle(h);
             }
         }
@@ -536,21 +548,7 @@ if ($pkg) {
 }
 
 pub fn terminate_existing_codex(install: &CodexInstall) {
-    let exe_file = install
-        .executable
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("ChatGPT.exe")
-        .to_ascii_lowercase();
-
-    terminate_processes_matching(|name, path| {
-        let n = name.to_ascii_lowercase();
-        let p = path.to_ascii_lowercase();
-        if n == "codex.exe" {
-            return p.is_empty() || p.contains("openai.codex");
-        }
-        n == exe_file && (p.is_empty() || p.contains("openai.codex"))
-    });
+    terminate_processes_matching(|_, path| is_desktop_executable(install, path));
 
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
@@ -562,19 +560,23 @@ pub fn terminate_existing_codex(install: &CodexInstall) {
 }
 
 pub fn is_codex_desktop_running(install: &CodexInstall) -> bool {
-    let exe_file = install
-        .executable
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("ChatGPT.exe")
-        .to_ascii_lowercase();
+    !find_processes_matching(|_, path| is_desktop_executable(install, path)).is_empty()
+}
 
-    !find_processes_matching(|name, path| {
-        let n = name.to_ascii_lowercase();
-        let p = path.to_ascii_lowercase();
-        n == exe_file && p.contains("openai.codex")
-    })
-    .is_empty()
+fn is_desktop_executable(install: &CodexInstall, path: &str) -> bool {
+    !path.is_empty() && install.executable.to_string_lossy().eq_ignore_ascii_case(path)
+}
+
+#[test]
+fn qa_desktop_process_match_requires_known_path() {
+    let install = CodexInstall {
+        executable: PathBuf::from(r"C:\WindowsApps\OpenAI.Codex_1\app\ChatGPT.exe"),
+        app_id: None,
+        package_family_name: None,
+    };
+    assert!(is_desktop_executable(&install, r"c:\windowsapps\openai.codex_1\app\CHATGPT.exe"));
+    assert!(!is_desktop_executable(&install, ""));
+    assert!(!is_desktop_executable(&install, r"C:\OpenAI.Codex\CLI\codex.exe"));
 }
 
 pub fn build_activation_script(

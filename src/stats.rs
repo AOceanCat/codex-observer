@@ -62,6 +62,7 @@ struct CachedFile {
     len: u64,
     mtime: SystemTime,
     parser: RolloutParser,
+    is_subagent: bool,
     stats: SessionStats,
 }
 
@@ -76,11 +77,9 @@ static CACHE: LazyLock<Mutex<StatsCache>> = LazyLock::new(|| {
 });
 
 fn codex_sessions_dir() -> Option<PathBuf> {
-    if let Some(home) = std::env::var_os("CODEX_HOME") {
+    if let Some(home) = std::env::var_os("CODEX_HOME").filter(|h| !h.is_empty()) {
         let p = PathBuf::from(home).join("sessions");
-        if p.is_dir() {
-            return Some(p);
-        }
+        return p.is_dir().then_some(p);
     }
     let userprofile = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
     let p = PathBuf::from(userprofile).join(".codex").join("sessions");
@@ -126,12 +125,12 @@ pub fn read_stats(thread_id: Option<&str>) -> Option<SessionStats> {
     stats.fallback = thread_id.is_none_or(|x| x.trim().is_empty());
     if let Some(root) = codex_sessions_dir() {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
-        if stats.five_reset.is_some_and(|r| r <= now) {
+        if stats.five_reset.is_some_and(|r| r <= now) || stats.five_at / 1000 > now + 60 {
             stats.five = None;
             stats.five_reset = None;
             stats.five_at = 0;
         }
-        if stats.week_reset.is_some_and(|r| r <= now) {
+        if stats.week_reset.is_some_and(|r| r <= now) || stats.week_at / 1000 > now + 60 {
             stats.week = None;
             stats.week_reset = None;
             stats.week_at = 0;
@@ -317,7 +316,7 @@ fn load_or_cache(path: &Path, len: u64, mtime: SystemTime) -> Option<(SessionSta
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = cache.by_path.get(path) {
             if entry.len == len && entry.mtime == mtime {
-                return Some((entry.stats.clone(), entry.parser.is_subagent));
+                return Some((entry.stats.clone(), entry.is_subagent));
             }
         }
         cache
@@ -328,8 +327,7 @@ fn load_or_cache(path: &Path, len: u64, mtime: SystemTime) -> Option<(SessionSta
     };
 
     parser.update(path, len, mtime)?;
-    let stats = parser.snapshot();
-    let is_subagent = parser.is_subagent;
+    let (stats, is_subagent) = parser.snapshot();
     {
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         // Bound retained parsed sessions when browsing long histories.
@@ -349,6 +347,7 @@ fn load_or_cache(path: &Path, len: u64, mtime: SystemTime) -> Option<(SessionSta
                 len,
                 mtime,
                 parser,
+                is_subagent,
                 stats: stats.clone(),
             },
         );
@@ -419,9 +418,55 @@ fn payload_tokens(v: &Value) -> u64 {
         _ => 0,
     }
 }
+
+// Recognize common shell file arguments without evaluating the command.
+fn shell_file_arg(mut args: &str) -> Option<&str> {
+    let mut skip_value = false;
+    while !args.trim_start().is_empty() {
+        args = args.trim_start();
+        let token;
+        if let Some(quote @ ('\'' | '"')) = args.chars().next() {
+            (token, args) = args[1..].split_once(quote)?;
+        } else {
+            let end = args.find(char::is_whitespace).unwrap_or(args.len());
+            (token, args) = args.split_at(end);
+        }
+        if skip_value {
+            skip_value = false;
+        } else if token.starts_with('-') {
+            skip_value = matches!(token.to_ascii_lowercase().as_str(),
+                "-encoding" | "-totalcount" | "-first" | "-last" | "-tail" | "-pattern"
+                | "-readcount" | "-delimiter" | "-n" | "-c");
+        } else if token.contains('.') {
+            return Some(token);
+        }
+    }
+    None
+}
+
+// Detect replacements that grew between polls without rereading a large rollout.
+// Keep only a hash of the previous head and tail, never the sampled message text.
+fn revision_sample(file: &mut File, len: u64) -> std::io::Result<u64> {
+    use std::hash::{DefaultHasher, Hasher};
+    use std::io::Read;
+    let mut hash = DefaultHasher::new();
+    let mut buf = [0u8; 4096];
+    let n = len.min(buf.len() as u64) as usize;
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut buf[..n])?;
+    hash.write(&buf[..n]);
+    if len > n as u64 {
+        file.seek(SeekFrom::Start(len - n as u64))?;
+        file.read_exact(&mut buf[..n])?;
+        hash.write(&buf[..n]);
+    }
+    Ok(hash.finish())
+}
+
 #[derive(Clone, Default)]
 struct RolloutParser {
     offset: u64,
+    sample: u64,
     len: u64,
     mtime: Option<SystemTime>,
     trailing_line: Option<String>,
@@ -452,20 +497,26 @@ impl RolloutParser {
             *self = Self::default();
         }
         let mut file = File::open(path).ok()?;
+        if self.len > 0 && revision_sample(&mut file, self.len).ok()? != self.sample {
+            *self = Self::default();
+        }
+        self.sample = revision_sample(&mut file, len).ok()?;
         file.seek(SeekFrom::Start(self.offset)).ok()?;
         let capped = std::io::Read::take(file, len.saturating_sub(self.offset));
         let mut reader = BufReader::new(capped);
         let mut buf = Vec::new();
+        let mut bytes = self.offset;
         self.trailing_line = None;
         loop {
             buf.clear();
             let n = match reader.read_until(b'\n', &mut buf) {
                 Ok(n) => n,
-                Err(_) => break,
+                Err(_) => return None,
             };
             if n == 0 {
                 break;
             }
+            bytes += n as u64;
             let ended_nl = buf.last() == Some(&b'\n');
             if let Ok(text) = std::str::from_utf8(&buf) {
                 if ended_nl {
@@ -478,12 +529,15 @@ impl RolloutParser {
                 self.offset += n as u64;
             }
         }
+        if bytes != len {
+            return None;
+        }
         self.len = len;
         self.mtime = Some(mtime);
         Some(())
     }
 
-    fn snapshot(&self) -> SessionStats {
+    fn snapshot(&self) -> (SessionStats, bool) {
         let mut owned;
         let p = if let Some(ref tail) = self.trailing_line {
             owned = self.clone();
@@ -553,7 +607,7 @@ impl RolloutParser {
         stats.tools = rank(&p.tools);
         stats.files = rank(&p.files);
         stats.skills = rank(&p.skills);
-        stats
+        (stats, p.is_subagent)
     }
 
     fn parse_line(&mut self, line: &str) {
@@ -827,13 +881,12 @@ impl RolloutParser {
                         }
                     }
                     if !raw_cmd.is_empty() {
-                        let cmd = raw_cmd
-                            .replace("\\n", ";")
-                            .replace([';', '|', '`', '"'], "\n");
+                        let cmd = raw_cmd.replace([';', '|', '\u{60}'], "\n");
                         let cmd = cmd.replace("cmd:", "\n").replace("cmd :", "\n");
                         for l in cmd.lines().take(80) {
-                            let mut tokens = l.split_whitespace();
-                            let op = tokens.next().unwrap_or("").to_ascii_lowercase();
+                            let l = l.trim_start().trim_start_matches(['"', '\'']);
+                            let Some((op, args)) = l.split_once(char::is_whitespace) else { continue };
+                            let op = op.to_ascii_lowercase();
                             if matches!(
                                 op.as_str(),
                                 "cat"
@@ -845,20 +898,8 @@ impl RolloutParser {
                                     | "out-file"
                                     | "head"
                                     | "tail"
-                            ) {
-                                for t in tokens.take_while(|t| !matches!(*t, "|" | ";")) {
-                                    if !t.starts_with('-') && !t.chars().all(|c| c.is_ascii_digit())
-                                    {
-                                        note(
-                                            t,
-                                            matches!(
-                                                op.as_str(),
-                                                "set-content" | "add-content" | "out-file"
-                                            ),
-                                        );
-                                        break;
-                                    }
-                                }
+                            ) && let Some(path) = shell_file_arg(args) {
+                                note(path, matches!(op.as_str(), "set-content" | "add-content" | "out-file"));
                             }
                         }
                     }
@@ -1003,10 +1044,13 @@ impl RolloutParser {
                 if rl["limit_id"].as_str().is_some_and(|id| id != "codex") {
                     return;
                 }
-                let event_at = ts
-                    .and_then(parse_iso_ms)
-                    .and_then(|x| u64::try_from(x).ok())
-                    .unwrap_or(0);
+                let event_at = match ts {
+                    None => 0,
+                    Some(t) => {
+                        let Some(ms) = parse_iso_ms(t).and_then(|x| u64::try_from(x).ok()) else { return };
+                        ms
+                    }
+                };
                 let before = (stats.five, stats.week, stats.five_reset, stats.week_reset);
                 for k in ["primary", "secondary"] {
                     let q = &rl[k];
@@ -1016,13 +1060,14 @@ impl RolloutParser {
                     if !(0.0..=100.0).contains(&n) { continue; }
                     let left = Some(100. - n);
                     let reset = q["resets_at"].as_u64();
+                    if reset.is_none_or(|r| r <= event_at / 1000) { continue; }
                     match q["window_minutes"].as_u64() {
-                        Some(300) => {
+                        Some(300) if event_at >= stats.five_at => {
                             stats.five = left;
                             stats.five_reset = reset;
                             stats.five_at = event_at;
                         }
-                        Some(10080) => {
+                        Some(10080) if event_at >= stats.week_at => {
                             stats.week = left;
                             stats.week_reset = reset;
                             stats.week_at = event_at;
@@ -1093,36 +1138,52 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
     let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     let mut parser = RolloutParser::default();
     parser.update(path, meta.len(), mtime)?;
-    Some((parser.snapshot(), parser.is_subagent))
+    Some(parser.snapshot())
 }
 
 fn parse_iso_ms(s: &str) -> Option<i64> {
-    // Minimal RFC3339 parser for YYYY-MM-DDTHH:MM:SS(.sss)?Z
     let s = s.trim();
-    if s.len() < 19 {
+    let bytes = s.as_bytes();
+    if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ') || bytes[13] != b':' || bytes[16] != b':'
+    {
         return None;
     }
-    let y: i64 = s.get(0..4)?.parse().ok()?;
-    let mo: i64 = s.get(5..7)?.parse().ok()?;
-    let d: i64 = s.get(8..10)?.parse().ok()?;
-    let h: i64 = s.get(11..13)?.parse().ok()?;
-    let mi: i64 = s.get(14..16)?.parse().ok()?;
-    let sec: i64 = s.get(17..19)?.parse().ok()?;
-
-    let mut ms: i64 = 0;
-    if s.as_bytes().get(19) == Some(&b'.') {
-        let frac: String = s[20..].chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !frac.is_empty() {
-            let mut padded = frac;
-            while padded.len() < 3 {
-                padded.push('0');
-            }
-            ms = padded[..3].parse().unwrap_or(0);
-        }
+    let digits = |v: &str| -> Option<i64> {
+        v.bytes().all(|b| b.is_ascii_digit()).then(|| v.parse().ok()).flatten()
+    };
+    let y = digits(s.get(..4)?)?;
+    let mo = digits(s.get(5..7)?)?;
+    let d = digits(s.get(8..10)?)?;
+    let h = digits(s.get(11..13)?)?;
+    let mi = digits(s.get(14..16)?)?;
+    let sec = digits(s.get(17..19)?)?;
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let month_days = [0,31,28 + i64::from(leap),31,30,31,30,31,31,30,31,30,31];
+    if d == 0 || d > *month_days.get(mo as usize)? || h > 23 || mi > 59 || sec > 59 {
+        return None;
     }
-
+    let mut rest = &s[19..];
+    let mut ms = 0;
+    if let Some(frac) = rest.strip_prefix('.') {
+        let n = frac.bytes().take_while(u8::is_ascii_digit).count();
+        if n == 0 { return None; }
+        let k = n.min(3);
+        ms = digits(&frac[..k])? * 10_i64.pow(3 - k as u32);
+        rest = &frac[n..];
+    }
+    let offset = match rest.as_bytes() {
+        b"" | b"Z" | b"z" => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let hours = digits(rest.get(1..3)?)?;
+            let mins = digits(rest.get(4..)?)?;
+            if hours > 23 || mins > 59 { return None; }
+            (hours * 60 + mins) * if *sign == b'+' { 1 } else { -1 }
+        }
+        _ => return None,
+    };
     let days = days_from_civil(y, mo, d);
-    Some((((days * 24 + h) * 60 + mi) * 60 + sec) * 1000 + ms)
+    Some((((days * 24 + h) * 60 + mi - offset) * 60 + sec) * 1000 + ms)
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -1141,12 +1202,12 @@ mod tests {
 
     #[test]
     fn parses_real_local_session_if_present() {
-        let stats = read_stats(None);
-        if let Some(s) = stats {
-            assert!(s.turns > 0, "expected turns > 0");
-            assert!(s.steps > 0, "expected steps > 0");
-            assert!(s.total > 0, "expected total > 0");
-            assert!(s.capacity > 0, "expected capacity > 0");
+        // A fresh profile or a just-started turn has no token_count yet.
+        if let Some(s) = read_stats(None) {
+            assert!(s.fallback);
+            if s.total > 0 {
+                assert!(s.steps > 0, "usage should register at least one step");
+            }
             if s.input > 0 {
                 let pct = 100.0 * (s.cached as f64) / (s.input as f64);
                 assert!((0.0..=100.0).contains(&pct));
@@ -1243,6 +1304,7 @@ struct Reading {
 #[derive(Default)]
 struct QuotaLog {
     offset: u64,
+    sample: u64,
     revision: Option<(u64, SystemTime)>,
     values: [Reading; 2],
 }
@@ -1252,28 +1314,29 @@ impl QuotaLog {
             return Ok(());
         }
         let mut file = File::open(path)?;
-        if self.revision.is_some_and(|(old, _)| len <= old) {
-            *self = Self::default()
+        if let Some((old, _)) = self.revision
+            && (len <= old || revision_sample(&mut file, old)? != self.sample)
+        {
+            *self = Self::default();
         }
+        self.sample = revision_sample(&mut file, len)?;
         file.seek(SeekFrom::Start(self.offset))?;
         // Never advance past the metadata snapshot if Codex appends during a scan.
         let file = std::io::Read::take(file, len.saturating_sub(self.offset));
         let mut reader = BufReader::new(file);
         let mut line = Vec::new();
+        let mut bytes = self.offset;
         loop {
             line.clear();
             let n = reader.read_until(b'\n', &mut line)?;
             if n == 0 {
                 break;
             }
+            bytes += n as u64;
             if line.last() == Some(&b'\n') {
                 self.offset += n as u64
             }
-            if !line.starts_with(b"{")
-                || !line[..line.len().min(200)]
-                    .windows(11)
-                    .any(|x| x == b"token_count")
-            {
+            if !std::str::from_utf8(&line).is_ok_and(|s| s.contains("token_count")) {
                 continue;
             }
             let Ok(v) = serde_json::from_slice::<Value>(&line) else {
@@ -1318,6 +1381,9 @@ impl QuotaLog {
                 }
             }
         }
+        if bytes != len {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
         self.revision = Some((len, time));
         Ok(())
     }
@@ -1346,7 +1412,10 @@ fn global_quota_from(files: &[(PathBuf, SystemTime, u64)], now: u64) -> [Reading
             continue;
         }
         let log = logs.entry(path.clone()).or_default();
-        let _ = log.update(path, *len, *time, now);
+        if log.update(path, *len, *time, now).is_err() {
+            logs.remove(path);
+            continue;
+        }
         for (dst, val) in best.iter_mut().zip(log.values) {
             if val.reset > now && val.at > dst.at {
                 *dst = val
@@ -1505,7 +1574,7 @@ fn qa_incremental_matches_full_parse() {
     let meta = fs::metadata(&path).unwrap();
     parser.update(&path, meta.len(), meta.modified().unwrap()).unwrap();
 
-    let inc = parser.snapshot();
+    let inc = parser.snapshot().0;
     let (full, full_sub) = parse_rollout_file(&path).unwrap();
     fs::remove_file(&path).unwrap();
 
@@ -1547,4 +1616,71 @@ fn qa_global_quota_not_blocked_by_active_message_stamp() {
     }
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(active.five, Some(65.0));
+}
+
+#[test]
+fn qa_timestamp_offsets_and_invalid_dates() {
+    assert_eq!(parse_iso_ms("1970-01-01T08:00:00.25+08:00"), Some(250));
+    assert_eq!(parse_iso_ms("1969-12-31T19:00:00-05:00"), Some(0));
+    for bad in ["2026-02-29T00:00:00Z", "2026-01-01T24:00:00Z", "2026-01-01T00:00:00+01:99"] {
+        assert_eq!(parse_iso_ms(bad), None);
+    }
+}
+
+#[test]
+fn qa_rewritten_rollout_and_quota() {
+    let path = std::env::temp_dir().join(format!("observer-rewrite-{}.jsonl", std::process::id()));
+    let event = r#"{"timestamp":"1970-01-01T00:00:10Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":300,"used_percent":10,"resets_at":500}}}}"#;
+    let mut parser = RolloutParser::default();
+    let mut log = QuotaLog::default();
+    for data in [
+        format!("{event}\n"),
+        format!("{}\n", " ".repeat(event.len() + 3)),
+    ] {
+        fs::write(&path, &data).unwrap();
+        let len = data.len() as u64;
+        let now = SystemTime::now();
+        parser.update(&path, len, now).unwrap();
+        log.update(&path, len, now, 20).unwrap();
+    }
+    fs::remove_file(path).unwrap();
+    assert_eq!(parser.snapshot().0.five, None);
+    assert_eq!(log.values[0].reset, 0);
+}
+
+#[test]
+fn qa_stale_quota_and_reordered_fields() {
+    let path = std::env::temp_dir().join(format!("observer-order-{}.jsonl", std::process::id()));
+    let event = r#"{"type":"event_msg","timestamp":"1970-01-01T00:00:20Z","payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":300,"used_percent":40,"resets_at":500}}}}"#;
+    let old = event.replace("20Z", "10Z").replace(":40,", ":10,");
+    let data = format!("{}{event}\n{old}\n", " ".repeat(201));
+    fs::write(&path, &data).unwrap();
+    let mut log = QuotaLog::default();
+    log.update(&path, data.len() as u64, SystemTime::now(), 25).unwrap();
+    let s = parse_rollout_file(&path).unwrap().0;
+    fs::remove_file(path).unwrap();
+    assert_eq!((s.five, log.values[0].left), (Some(60.), 60.));
+}
+
+#[test]
+fn qa_unterminated_subagent_metadata() {
+    let path = std::env::temp_dir().join(format!("observer-tail-{}.jsonl", std::process::id()));
+    fs::write(&path, r#"{"type":"session_meta","payload":{"source":{"subagent":{}}}}"#).unwrap();
+    let (_, sub) = parse_rollout_file(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    assert!(sub);
+}
+
+#[test]
+fn qa_quoted_windows_file_arguments() {
+    let mut parser = RolloutParser::default();
+    let cmd = r#"Get-Content -Encoding UTF8 -LiteralPath "C:\new folder\my file.rs"; Set-Content 'C:\new folder\out file.md' hello"#;
+    parser.parse_line(&serde_json::json!({
+        "type":"response_item",
+        "payload":{"name":"exec_command","type":"function_call",
+            "arguments":serde_json::json!({"cmd":cmd}).to_string()}
+    }).to_string());
+    let stats = parser.snapshot().0;
+    assert!(stats.references.iter().any(|(f,r,w,_)| f=="my file.rs" && (*r,*w)==(1,0)));
+    assert!(stats.references.iter().any(|(f,r,w,_)| f=="out file.md" && (*r,*w)==(0,1)));
 }

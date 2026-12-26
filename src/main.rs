@@ -191,22 +191,26 @@ async fn main() {
         }
     }
 
-    init_log(&dir);
-
     if !acquire_single_instance_mutex() {
+        init_log_append(&dir);
         log_line("another instance of Codex launcher is already running; focusing existing window");
         focus_existing_codex_window();
         return;
     }
 
+    init_log(&dir);
     log_line("starting Codex launcher");
 
     let debug_port = std::env::var("CODEX_OBSERVER_PORT")
         .ok()
         .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&port| port != 0)
         .unwrap_or(DEBUG_PORT);
 
-    if !cdp::endpoint_available(debug_port) {
+    if cdp::port_open(debug_port) {
+        // The renderer may still be starting. Do not terminate Codex on a port conflict.
+        log_line(&format!("waiting for Codex CDP on occupied port {debug_port}"));
+    } else {
         let install = match packaged_launch::discover_codex_install() {
             Ok(i) => i,
             Err(err) => {
@@ -230,8 +234,6 @@ async fn main() {
             log_line(&format!("launch error: {err:#}"));
             return;
         }
-    } else {
-        log_line(&format!("attaching to existing CDP on port {debug_port}"));
     }
 
     // Wait for Codex renderer page target to become available
@@ -247,8 +249,7 @@ async fn main() {
                     if let Some(ws_url) = page.web_socket_debugger_url.clone() {
                         if last_ws_url.as_deref() != Some(&ws_url) {
                             log_line(&format!(
-                                "selected page target id={} title={:?} url={}",
-                                page.id, page.title, page.url
+                                "selected Codex page target id={}", page.id
                             ));
                             last_ws_url = Some(ws_url.clone());
                         }
@@ -274,6 +275,10 @@ async fn main() {
                     }
                 }
             }
+        }
+        if last_ws_url.is_none() && Instant::now() >= wait_deadline {
+            log_line("no Codex page found within 30 seconds; check debug port");
+            break;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }

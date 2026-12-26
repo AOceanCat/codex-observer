@@ -81,7 +81,7 @@ pub fn run_cli(opts: InstallArgs) -> i32 {
 }
 
 fn codex_home_dir() -> Result<PathBuf> {
-    if let Some(h) = std::env::var_os("CODEX_HOME") {
+    if let Some(h) = std::env::var_os("CODEX_HOME").filter(|h| !h.is_empty()) {
         return Ok(PathBuf::from(h));
     }
     let home = std::env::var_os("USERPROFILE")
@@ -174,28 +174,6 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn remove_toml_section(text: &str, header: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut skipping = false;
-    for chunk in text.split_inclusive('\n') {
-        let line = chunk.trim_end_matches(&['\r', '\n'][..]);
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('[') {
-            let before_comment = trimmed.split('#').next().unwrap_or("").trim();
-            if before_comment == header {
-                skipping = true;
-                continue;
-            } else {
-                skipping = false;
-            }
-        }
-        if !skipping {
-            out.push_str(chunk);
-        }
-    }
-    out
-}
-
 fn strip_observer_keys(mut table: toml::Table) -> toml::Table {
     if let Some(toml::Value::Table(plugins)) = table.get_mut("plugins") {
         plugins.remove(PLUGIN_KEY);
@@ -217,41 +195,67 @@ fn build_updated_config_toml(orig: &str, deployed_root: &Path, enable: bool) -> 
     let orig_table: toml::Table =
         toml::from_str(orig_no_bom).context("parse existing config.toml")?;
 
-    let mut updated = orig_no_bom.to_string();
-    for header in [
-        format!("[marketplaces.{MARKETPLACE_NAME}]"),
-        format!("[marketplaces.\"{MARKETPLACE_NAME}\"]"),
-        format!("[marketplaces.'{MARKETPLACE_NAME}']"),
-        format!("[plugins.\"{PLUGIN_KEY}\"]"),
-        format!("[plugins.'{PLUGIN_KEY}']"),
-    ] {
-        updated = remove_toml_section(&updated, &header);
-    }
-    let trimmed = updated.trim_end_matches(&['\r', '\n', ' ', '\t'][..]);
-
-    let result = if enable {
-        let json_path = serde_json::to_string(&deployed_root.to_string_lossy().to_string())?;
-        if trimmed.is_empty() {
-            format!(
-                "[marketplaces.{MARKETPLACE_NAME}]\r\nsource_type = \"local\"\r\nsource = {json_path}\r\n\r\n[plugins.\"{PLUGIN_KEY}\"]\r\nenabled = true\r\n"
-            )
-        } else {
-            format!(
-                "{trimmed}\r\n\r\n[marketplaces.{MARKETPLACE_NAME}]\r\nsource_type = \"local\"\r\nsource = {json_path}\r\n\r\n[plugins.\"{PLUGIN_KEY}\"]\r\nenabled = true\r\n"
-            )
+    // TOML also permits dotted keys, inline tables, and whitespace around dots.
+    // Edit the parsed tree so a header-like line in a multiline string is never removed.
+    let mut doc = orig_no_bom.parse::<toml_edit::DocumentMut>()?;
+    let mut changed = false;
+    for (section, key) in [("marketplaces", MARKETPLACE_NAME), ("plugins", PLUGIN_KEY)] {
+        if !doc.contains_key(section) {
+            if !enable {
+                continue;
+            }
+            let mut parent = toml_edit::Table::new();
+            parent.set_implicit(true);
+            doc.insert(section, toml_edit::Item::Table(parent));
         }
-    } else if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!("{trimmed}\r\n")
-    };
+        let parent = doc[section].as_table_like_mut().context("expected a TOML table")?;
+        if enable {
+            if !parent.contains_key(key) {
+                parent.insert(key, toml_edit::Item::Table(toml_edit::Table::new()));
+            }
+            let entry = parent.get_mut(key).and_then(toml_edit::Item::as_table_like_mut)
+                .context("expected a plugin or marketplace table")?;
+            if section == "plugins" {
+                entry.insert("enabled", toml_edit::value(true));
+            } else {
+                entry.insert("source_type", toml_edit::value("local"));
+                entry.insert("source", toml_edit::value(deployed_root.to_string_lossy().as_ref()));
+            }
+            changed = true;
+        } else if parent.remove(key).is_some() {
+            if parent.is_empty() {
+                doc.remove(section);
+            }
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(orig.to_owned());
+    }
+    let mut result = doc.to_string();
+    if orig.contains("\r\n") {
+        result = result.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
 
     let new_table: toml::Table =
         toml::from_str(&result).context("validate updated config.toml syntax")?;
     if strip_observer_keys(orig_table) != strip_observer_keys(new_table) {
         bail!("Unrelated config.toml entries would change; aborting safely.");
     }
+    if orig.starts_with('\u{feff}') {
+        result.insert(0, '\u{feff}');
+    }
     Ok(result)
+}
+
+// Validate the proposed edit before stopping the running client. The actual
+// update reads the file again in case Codex flushed changes on shutdown.
+fn check_config(home: &Path, root: &Path, enable: bool) -> Result<()> {
+    let path = home.join("config.toml");
+    if path.try_exists()? {
+        build_updated_config_toml(&fs::read_to_string(path)?, root, enable)?;
+    }
+    Ok(())
 }
 
 fn update_codex_config(codex_home: &Path, deployed_root: &Path, enable: bool) -> Result<()> {
@@ -287,8 +291,7 @@ fn update_codex_config(codex_home: &Path, deployed_root: &Path, enable: bool) ->
     let tmp = codex_home.join(tmp_name);
     fs::write(&tmp, updated.as_bytes())?;
 
-    let current = fs::read_to_string(&config_toml).unwrap_or_default();
-    if current != orig {
+    if !matches!(fs::read_to_string(&config_toml), Ok(current) if current == orig) {
         let _ = fs::remove_file(&tmp);
         bail!("config.toml changed during update. Please retry.");
     }
@@ -376,16 +379,17 @@ fn run_install(source: Option<&Path>, kill: bool, relaunch: bool) -> Result<()> 
         bail!("Missing plugin runtime binary: {}", src_exe.display());
     }
 
-    println!("[1/5] Stopping running launcher...");
-    stop_launcher_and_codex(kill, &deployed_exe, &legacy_exe);
-
-    println!("[2/5] Backing up original shortcut and deploying plugin package...");
+    if is_reparse_point(&deployed_root) {
+        bail!("Unsafe deployment path: {}", deployed_root.display());
+    }
+    check_config(&codex_home, &deployed_root, true)?;
+    println!("[1/5] Backing up original shortcut...");
     fs::create_dir_all(&deployed_root)?;
-    if !shortcut_backup.exists() {
+    if !shortcut_backup.try_exists()? {
         if legacy_bak.is_file() {
             fs::copy(&legacy_bak, &shortcut_backup)?;
         } else if shortcut_path.is_file() {
-            let target = read_shortcut_target(&shortcut_path).unwrap_or_default();
+            let target = read_shortcut_target(&shortcut_path)?;
             let t_low = target.to_ascii_lowercase();
             let dep_low = deployed_exe.to_string_lossy().to_ascii_lowercase();
             let leg_low = legacy_exe.to_string_lossy().to_ascii_lowercase();
@@ -398,6 +402,8 @@ fn run_install(source: Option<&Path>, kill: bool, relaunch: bool) -> Result<()> 
         }
     }
 
+    println!("[2/5] Stopping running launcher and deploying plugin package...");
+    stop_launcher_and_codex(kill, &deployed_exe, &legacy_exe);
     copy_dir_recursive(&src_agents, &deployed_root.join(".agents"))?;
     copy_dir_recursive(&src_plugins, &deployed_root.join("plugins"))?;
 
@@ -486,6 +492,12 @@ fn run_uninstall(kill: bool, relaunch: bool) -> Result<()> {
         bail!("Original shortcut backup missing. No changes made.");
     }
 
+    for dir in [&deployed_root, &cache_dir] {
+        if is_reparse_point(dir) {
+            bail!("Unsafe reparse point detected at {}", dir.display());
+        }
+    }
+    check_config(&codex_home, &deployed_root, false)?;
     println!("[1/4] Stopping running launcher...");
     stop_launcher_and_codex(kill, &deployed_exe, &legacy_exe);
 
@@ -498,7 +510,13 @@ fn run_uninstall(kill: bool, relaunch: bool) -> Result<()> {
     } else {
         &legacy_bak
     };
-    fs::copy(bak, &shortcut_path)?;
+    // Never truncate the live shortcut if reading the backup fails midway.
+    let restored = desktop.join(format!("Observer-restore-{}.lnk", std::process::id()));
+    if let Err(err) = fs::copy(bak, &restored) {
+        let _ = fs::remove_file(&restored);
+        return Err(err.into());
+    }
+    replace_file_atomic(&restored, &shortcut_path)?;
 
     println!("[4/4] Cleaning deployed plugin directory and cache...");
     for dir in [&deployed_root, &cache_dir] {
@@ -868,4 +886,35 @@ enabled = false
         let _ = fs::remove_file(&lnk);
         assert!(got.eq_ignore_ascii_case(r"C:\Windows\System32\notepad.exe"), "got={got}");
     }
+}
+
+#[test]
+fn qa_uninstall_dotted_config() {
+    let orig = r#"plugins."codex-observer@codex-observer-local".enabled = true
+plugins."other@local".enabled = true
+[ marketplaces . "codex-observer-local" ] # managed
+source_type = "local"
+"#;
+    let root = Path::new(r"C:\local");
+    let off = build_updated_config_toml(orig, root, false).unwrap();
+    let parsed: toml::Table = toml::from_str(&off).unwrap();
+    assert!(parsed["plugins"].get(PLUGIN_KEY).is_none());
+    assert!(parsed.get("marketplaces").is_none());
+    let on = build_updated_config_toml(orig, root, true).unwrap();
+    let parsed: toml::Table = toml::from_str(&on).unwrap();
+    assert_eq!(parsed["plugins"]["other@local"]["enabled"].as_bool(), Some(true));
+    assert_eq!(parsed["marketplaces"][MARKETPLACE_NAME]["source"].as_str(), root.to_str());
+}
+
+#[test]
+fn qa_config_inline_and_multiline_preserved() {
+    let root = Path::new(r"C:\目录\A B");
+    let orig = "\u{feff}plugins = { other = { enabled = true } }\r\nnote = '''\r\n[marketplaces.codex-observer-local]\r\nkeep this\r\n'''\r\n";
+    let on = build_updated_config_toml(orig, root, true).unwrap();
+    assert!(on.starts_with('\u{feff}'));
+    assert!(on.contains("keep this"));
+    assert_eq!(build_updated_config_toml(&on, root, true).unwrap(), on);
+    let off = build_updated_config_toml(&on, root, false).unwrap();
+    assert!(!off.contains(PLUGIN_KEY));
+    assert!(off.contains("other"));
 }

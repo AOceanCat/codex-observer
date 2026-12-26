@@ -23,12 +23,6 @@ pub struct CdpTarget {
     pub web_socket_debugger_url: Option<String>,
 }
 
-pub fn endpoint_available(debug_port: u16) -> bool {
-    fetch_targets(debug_port, CDP_PROBE_TIMEOUT)
-        .map(|targets| select_codex_page_target(&targets).is_some())
-        .unwrap_or(false)
-}
-
 pub fn port_open(debug_port: u16) -> bool {
     let deadline = Instant::now() + CDP_PROBE_TIMEOUT;
     for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
@@ -90,7 +84,9 @@ fn fetch_targets_from(addr: SocketAddr, debug_port: u16, deadline: Instant) -> R
                     if let Some(sep) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                         let header = std::str::from_utf8(&buf[..sep]).unwrap_or("");
                         if let Some(cl) = parse_content_length(header) {
-                            expected_total = Some(sep + 4 + cl);
+                            expected_total = Some((sep + 4).checked_add(cl)
+                                .filter(|&n| n <= CDP_HTTP_MAX_BYTES)
+                                .context("oversized CDP response")?);
                         }
                     }
                 }
@@ -106,7 +102,11 @@ fn fetch_targets_from(addr: SocketAddr, debug_port: u16, deadline: Instant) -> R
     }
 
     let body = extract_http_body(&buf)?;
-    let targets: Vec<CdpTarget> = serde_json::from_slice(body).context("parse /json targets")?;
+    let mut targets: Vec<CdpTarget> = serde_json::from_slice(body).context("parse /json targets")?;
+    // The /json request sets this exact Host. Never follow a different endpoint.
+    let prefix = format!("ws://127.0.0.1:{debug_port}/devtools/page/");
+    targets.retain(|t| t.web_socket_debugger_url.as_deref()
+        .is_some_and(|url| url.strip_prefix(&prefix) == Some(t.id.as_str())));
     Ok(targets)
 }
 
@@ -127,44 +127,23 @@ fn extract_http_body(raw: &[u8]) -> Result<&[u8]> {
         .position(|w| w == b"\r\n\r\n")
         .context("invalid HTTP response from CDP")?;
     let header = std::str::from_utf8(&raw[..sep]).unwrap_or("");
-    if !header.starts_with("HTTP/1.1 200") && !header.starts_with("HTTP/1.0 200") {
+    let mut status = header.lines().next().unwrap_or_default().split_whitespace();
+    if !matches!(status.next(), Some("HTTP/1.1" | "HTTP/1.0")) || status.next() != Some("200") {
         bail!("unexpected CDP HTTP status: {}", header.lines().next().unwrap_or(""));
     }
     let body = &raw[sep + 4..];
     if let Some(cl) = parse_content_length(header) {
-        if body.len() >= cl {
-            return Ok(&body[..cl]);
-        }
+        return body.get(..cl).context("truncated CDP HTTP response");
     }
     Ok(body)
 }
 
 pub fn select_codex_page_target(targets: &[CdpTarget]) -> Option<&CdpTarget> {
-    let pages: Vec<&CdpTarget> = targets
-        .iter()
-        .filter(|t| {
-            t.target_type == "page"
-                && t.web_socket_debugger_url.is_some()
-                && !t.url.starts_with("devtools://")
-                && !t.url.starts_with("chrome-devtools://")
-        })
-        .collect();
-
-    if pages.is_empty() {
-        return None;
-    }
-
-    // Prefer app:// main Codex renderer window
-    if let Some(t) = pages.iter().find(|t| t.url.starts_with("app://")) {
-        return Some(*t);
-    }
-    if let Some(t) = pages
-        .iter()
-        .find(|t| t.title.to_ascii_lowercase().contains("codex") || t.title.to_ascii_lowercase().contains("chatgpt"))
-    {
-        return Some(*t);
-    }
-    Some(pages[0])
+    targets.iter().find(|t| {
+        t.target_type == "page"
+            && t.web_socket_debugger_url.is_some()
+            && t.url.starts_with("app://-/")
+    })
 }
 
 #[cfg(test)]
@@ -199,4 +178,21 @@ mod tests {
         let picked = select_codex_page_target(&targets).unwrap();
         assert_eq!(picked.id, "3");
     }
+}
+
+#[test]
+fn qa_cdp_rejects_incomplete_http() {
+    assert!(extract_http_body(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n[]").is_err());
+}
+
+#[test]
+fn qa_cdp_ignores_unrelated_pages() {
+    let page = CdpTarget {
+        target_type: "page".into(),
+        id: "1".into(),
+        title: "Codex".into(),
+        url: "https://example.org/".into(),
+        web_socket_debugger_url: Some("ws://127.0.0.1:9229/devtools/page/1".into()),
+    };
+    assert!(select_codex_page_target(&[page]).is_none());
 }
