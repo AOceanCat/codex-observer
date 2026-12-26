@@ -541,17 +541,22 @@ dialog::backdrop{backdrop-filter:blur(5px)}
   const UUID_RE =
     /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
-  function detectThreadId() {
+  function detectThreadId(slot) {
+    // Codex keeps other conversations mounted. The visible composer and its
+    // transcript share a scroll container, even when the URL has no thread ID.
+    const pane = slot.closest('.thread-scroll-container');
+    const markers = (pane || document).querySelectorAll(
+      '[data-response-annotation-conversation], [data-response-update-thread]'
+    );
+    for (let i = markers.length - 1; i >= 0; i--) {
+      const el = markers[i];
+      if (el.closest('[hidden],[inert],[aria-hidden="true"]') || !el.getClientRects().length) continue;
+      const id = (el.dataset.responseAnnotationConversation || el.dataset.responseUpdateThread || '').match(UUID_RE);
+      if (id) return id[0];
+    }
     const loc = `${location.pathname || ""} ${location.hash || ""} ${location.search || ""}`;
     const m = loc.match(UUID_RE);
     if (m) return m[0];
-
-    const ann = document.querySelector("[data-response-annotation-conversation]");
-    if (ann) {
-      const val = ann.getAttribute("data-response-annotation-conversation") || "";
-      const m2 = val.match(UUID_RE);
-      if (m2) return m2[0];
-    }
 
     const activeThread = document.querySelector(
       '[data-app-action-sidebar-thread-active="true"][data-app-action-sidebar-thread-id], [aria-current="page"][data-app-action-sidebar-thread-id], [data-sidebar-archive-thread-id][aria-current="page"], [aria-current="page"][href*="/"], [data-active="true"][data-thread-id], [data-thread-id][aria-selected="true"]'
@@ -1107,6 +1112,7 @@ function mountDragon(bar,readStats){
    if(next!==composerBusy){
      composerBusy=next;
      if(next){joy=0;if(stage==='done')show('')}
+     else announceFinish();
      due=0;
      queueMicrotask(()=>{if(alive)sync()});
    }
@@ -1674,7 +1680,7 @@ function mountDragon(bar,readStats){
    if(review!==waiting){waiting=review;if(review){sound('review_alert');if(!mode)show('review')}else if(stage==='review')show('')}
    if(p.blink&&now>=nextBlink){blink=now+145;nextBlink=now+3600+Math.random()*3800}
    
-   announceFinish();visual(now);place();
+   visual(now);announceFinish();place();
  }
  let pendingFinish=null;
  const announced=new Map();
@@ -1748,7 +1754,7 @@ function mountDragon(bar,readStats){
     }
 
     const slot = found.parent;
-    const id = detectThreadId();
+    const id = detectThreadId(slot);
 
     if (activeThread !== id) {
       const sameResolved =
