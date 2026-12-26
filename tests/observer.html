@@ -72,6 +72,10 @@ window.addEventListener('load', async () => {
     await bar.pick('');
     bar.update({five:35,week:10,turns:0,steps:0,compactions:0,stamp:null});
     check(!/1970|Invalid Date/.test(bar.modal.querySelector('.history').textContent),'empty history');
+    bar.update({...stats,live_quota_at:[Date.now(),null],five:42,week:12});
+    check(bar.modal.querySelector('.quota').parentElement.textContent.includes('5h 账户查询'),'live source');
+    check(root.querySelector('#shortquota').textContent.includes('42%'),'idle refresh');
+    check(bar.modal.querySelector('.quota').textContent.includes('12%'),'weekly refresh');
     bar.update({...stats,five_reset:1});
     check(root.querySelector('#five').textContent.includes('待更新'),'expired quota');
     bar.modal.close();

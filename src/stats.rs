@@ -21,6 +21,7 @@ pub struct SessionStats {
     pub output: u64,
     pub reasoning: u64,
     pub compactions: u64,
+    pub live_quota_at: [Option<u64>; 2],
     pub five_reset: Option<u64>,
     pub week_reset: Option<u64>,
     pub history: Vec<(String, Option<f64>, Option<f64>, u64)>,

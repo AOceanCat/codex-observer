@@ -2,7 +2,7 @@
 
 ![Codex Observer for Windows · Live quota tracking with a white dragon desktop companion](docs/media/social-preview.png)
 
-[![Download v1.1.1 for Windows x64](docs/media/download.svg)](https://github.com/AOceanCat/codex-observer/releases/download/v1.1.1/codex-observer-v1.1.1-windows-x64.zip) [![AGPL-3.0-only](docs/media/license.svg)](LICENSE)
+[![Download v1.1.2 for Windows x64](docs/media/download.svg)](https://github.com/AOceanCat/codex-observer/releases/download/v1.1.2/codex-observer-v1.1.2-windows-x64.zip) [![AGPL-3.0-only](docs/media/license.svg)](LICENSE)
 
 **Codex Observer** is an unofficial local plugin for the Codex desktop app on Windows. Click the white dragon to see **your remaining five-hour and weekly quotas**. Pin both percentages below the message box to watch them change as you work.
 
@@ -32,7 +32,7 @@ If the conversation grows unexpectedly, check the context breakdown first. Here,
 <details>
 <summary>How are these figures calculated?</summary>
 
-- The plugin follows local Codex session logs. Quotas refresh as records arrive and can lag behind the service. **待更新** means the reading is missing or has expired. Accounts sharing a log directory can mix readings.
+- The launcher uses the bundled Codex CLI to check both quotas every minute, even between turns. It checks again after a reset. Each window uses the newer of the account reading and local session data. The inspector shows the source. Failed requests are retried with backoff. History and per-turn changes still use local logs. **待更新** means the reading is missing or has expired. Accounts sharing a log directory can mix readings.
 - Generation speed includes the entire turn, including time spent waiting for tools. Cache hit rate is the share of input tokens served from cache.
 - Figures marked ≈ are local estimates. The breakdown covers recognizable text since the last compaction and excludes images and hidden instructions. The GIF and screenshots were recorded at different times.
 
@@ -45,7 +45,7 @@ Designed for the **Windows x64 MSIX build of ChatGPT / Codex**. The original `Ch
 > [!IMPORTANT]
 > Save your work first. Installation and removal both close and restart the app. The launcher opens local debugging port `9229`. Other programs on your machine may be able to access app contents through it. Use this plugin only on a trusted computer and keep the port off the network.
 
-1. [Download the Windows x64 ZIP for v1.1.1](https://github.com/AOceanCat/codex-observer/releases/download/v1.1.1/codex-observer-v1.1.1-windows-x64.zip) and extract the entire archive, including the hidden `.agents` and `.codex-plugin` folders.
+1. [Download the Windows x64 ZIP for v1.1.2](https://github.com/AOceanCat/codex-observer/releases/download/v1.1.2/codex-observer-v1.1.2-windows-x64.zip) and extract the entire archive, including the hidden `.agents` and `.codex-plugin` folders.
 2. In the `codex-observer` folder, double-click **`双击安装观察窗插件.bat`**. Use the same installer to upgrade an existing copy.
 3. After the app restarts, open a conversation and look below the message box. Keep using your original desktop shortcut.
 
@@ -56,7 +56,7 @@ Designed for the **Windows x64 MSIX build of ChatGPT / Codex**. The original `Ch
 
 - The default installation folder is `%USERPROFILE%\.codex\plugins\local-marketplaces\codex-observer-local`. The original shortcut is saved there as `ChatGPT.lnk.orig.bak`. If set, `CODEX_HOME` replaces the default `.codex` root.
 - The installer registers the local marketplace and enables the plugin in `config.toml`. It points the desktop shortcut to the plugin’s `runtime\Codex launcher.exe`. The launcher loads the interface over a local debugging connection without modifying signed files in WindowsApps.
-- Run this command in PowerShell from the extracted folder and compare the result with [SHA256SUMS for v1.1.1](https://github.com/AOceanCat/codex-observer/blob/v1.1.1/SHA256SUMS). You can also [build from source](docs/BUILD.md).
+- Run this command in PowerShell from the extracted folder and compare the result with [SHA256SUMS for v1.1.2](https://github.com/AOceanCat/codex-observer/blob/v1.1.2/SHA256SUMS). You can also [build from source](docs/BUILD.md).
 
 ```powershell
 Get-FileHash -Algorithm SHA256 'plugins/codex-observer/runtime/Codex launcher.exe'

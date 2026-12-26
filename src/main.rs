@@ -5,6 +5,7 @@ mod cdp;
 mod install;
 mod packaged_launch;
 mod stats;
+mod quota;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -253,6 +254,8 @@ async fn main() {
                             ));
                             last_ws_url = Some(ws_url.clone());
                         }
+                        static QUOTA: std::sync::Once = std::sync::Once::new();
+                        QUOTA.call_once(quota::start);
                         match bridge::run_session(&ws_url).await {
                             Ok(()) => log_line("CDP session ended cleanly"),
                             Err(err) => log_line(&format!("CDP session error: {err:#}")),

@@ -1,6 +1,6 @@
 {
   "name": "codex-observer",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Codex 桌面端输入框下方实时用量统计栏（轮次/步数、tok/s、累计 token、缓存命中率、上下文占用估算、5h/周剩余额度）与右下角白龙娘挂件。",
   "author": {
     "name": "Local User"

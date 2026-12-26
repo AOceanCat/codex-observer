@@ -2,7 +2,7 @@
 
 ![Codex Observer 观察窗 · 白龙娘桌宠与实时额度监控](docs/media/social-preview.png)
 
-[![下载 Windows x64 安装包 v1.1.1](docs/media/download.svg)](https://github.com/AOceanCat/codex-observer/releases/download/v1.1.1/codex-observer-v1.1.1-windows-x64.zip) [![AGPL-3.0-only](docs/media/license.svg)](LICENSE)
+[![下载 Windows x64 安装包 v1.1.2](docs/media/download.svg)](https://github.com/AOceanCat/codex-observer/releases/download/v1.1.2/codex-observer-v1.1.2-windows-x64.zip) [![AGPL-3.0-only](docs/media/license.svg)](LICENSE)
 
 **Codex Observer** 是 Windows 版 Codex 的非官方本地插件。点一下白龙娘，就能看到 **5 小时和本周还剩多少额度**。想一直看着数字变化，可以把额度固定在输入框下方。
 
@@ -32,7 +32,7 @@
 <details>
 <summary>这些数字怎么算？为什么有时显示「待更新」？</summary>
 
-- 插件从本机 Codex 会话日志读取最新有效记录。额度随日志更新，可能晚于服务端。记录缺失或已过重置时间时会显示「待更新」。多个账号共用日志目录时，额度可能混用。
+- 启动器通过随客户端安装的 Codex CLI 在后台每分钟查询一次 5 小时和每周额度，重置后会提前重查，无需发送消息。两档分别采用较新的账户查询或本地会话记录。观察窗标明数据来源。查询失败时会重试并回退到本地记录，过期或缺失时显示「待更新」。多账号共用日志目录时，记录可能混用。额度历史和本轮变化仍按会话日志计算。
 - 生成速度按整轮耗时计算，包括工具等待。缓存命中率按缓存输入占总输入的比例计算。
 - 带 ≈ 的数字是本地估算。构成占比以最近一次压缩后可识别的文本为基数，不包含图片、隐藏指令等开销。截图与动图录于不同时间。
 
@@ -45,7 +45,7 @@
 > [!IMPORTANT]
 > 安装和卸载都会关闭并重启客户端，请先保存工作。启动器会打开本机调试端口 `9229`，本机其他程序也可能通过它访问客户端内容。只在可信电脑上使用，不要将端口暴露到网络。
 
-1. [下载 v1.1.1 Windows x64 ZIP](https://github.com/AOceanCat/codex-observer/releases/download/v1.1.1/codex-observer-v1.1.1-windows-x64.zip)，完整解压，保留 `.agents` 和 `.codex-plugin` 隐藏目录。
+1. [下载 v1.1.2 Windows x64 ZIP](https://github.com/AOceanCat/codex-observer/releases/download/v1.1.2/codex-observer-v1.1.2-windows-x64.zip)，完整解压，保留 `.agents` 和 `.codex-plugin` 隐藏目录。
 2. 进入 `codex-observer` 目录，双击 **`双击安装观察窗插件.bat`**。从旧版本更新时直接运行新版安装脚本即可。
 3. 重启后打开一个对话，在输入框下方找统计栏。以后仍从原来的桌面快捷方式启动。
 
@@ -56,7 +56,7 @@
 
 - 默认部署到 `%USERPROFILE%\.codex\plugins\local-marketplaces\codex-observer-local`，原始快捷方式备份为该目录下的 `ChatGPT.lnk.orig.bak`。如设置了 `CODEX_HOME`，以该目录作为 Codex 配置根目录。
 - 在 `config.toml` 中注册本地市场并启用插件，将桌面快捷方式指向插件里的 `runtime\Codex launcher.exe`。启动器通过本机调试连接加载界面，无需修改 WindowsApps 中的签名文件。
-- 在解压目录打开 PowerShell，运行以下命令，与同版本的 [SHA256SUMS](https://github.com/AOceanCat/codex-observer/blob/v1.1.1/SHA256SUMS) 比对。也可以[自行编译](docs/BUILD.md)。
+- 在解压目录打开 PowerShell，运行以下命令，与同版本的 [SHA256SUMS](https://github.com/AOceanCat/codex-observer/blob/v1.1.2/SHA256SUMS) 比对。也可以[自行编译](docs/BUILD.md)。
 
 ```powershell
 Get-FileHash -Algorithm SHA256 'plugins/codex-observer/runtime/Codex launcher.exe'

@@ -13,7 +13,7 @@
   }
   const BINDING_NAME = "__codexObserverBinding";
   const GPT_ICON='data:image/png;base64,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';
-  const TAG = "codex-observer-dragon-v8";
+  const TAG = "codex-observer-dragon-v9";
 
   try {
     if (typeof window.__codexObserverCleanup === "function") {
@@ -325,7 +325,7 @@ dialog::backdrop{backdrop-filter:blur(5px)}
         const paintKey=JSON.stringify([
           this.selected, this.toolView, d, live.thread_id, live.model,
           live.turns, live.steps, live.used, live.capacity, live.five, live.week,
-          live.five_reset, live.week_reset, live.recent, live.titles,
+          live.five_reset, live.week_reset, live.live_quota_at, live.recent, live.titles,
         ]);
         if(this.paintKey===paintKey)return;
         this.paintKey=paintKey;
@@ -384,6 +384,11 @@ dialog::backdrop{backdrop-filter:blur(5px)}
         partsLabels.forEach((label,i)=>{const v=parts[i],p=100*v/sum;meter(ctx,label,v?approx(v)+' ('+pct(p)+')':'—',p)});
         ctx.title='占比以最近一次压缩后可识别的消息和工具文本为基数。未计入图片、隐藏指令或协议开销。';
         const quotaBox=card(box,'模型额度与重置时间',live.model||'Codex',2);
+        const sources=['five','week'].map((key,i)=>{
+          const at=live.live_quota_at?.[i];
+          return at?'账户查询 '+new Date(at).toLocaleTimeString():Number.isFinite(live[key])?'会话日志':'待更新'
+        });
+        el(quotaBox,'small',sources[0]===sources[1]?sources[0]:'5h '+sources[0]+' · 周 '+sources[1]);
         const panel=el(quotaBox,'div','','quota');
         for(const [k,label] of [['five','5 小时剩余额度'],['week','每周剩余额度']]){
           const t=live[k+'_reset'],expired=t&&t*1000<=Date.now();
@@ -1727,6 +1732,15 @@ function mountDragon(bar,readStats){
 
   function sync() {
     if (disposed) return;
+    // Even an interrupted bridge must not leave an expired reading on screen.
+    const current=bar.data;
+    if(current&&['five','week'].some(k=>current[k+'_reset']&&current[k+'_reset']<=Date.now()/1000&&Number.isFinite(current[k]))){
+      const clean={...current};
+      for(const k of ['five','week'])if(clean[k+'_reset']&&clean[k+'_reset']<=Date.now()/1000){
+        clean[k]=null;clean[k+'_reset']=null;
+      }
+      bar.update(clean);dragon.update(clean);
+    }
     const found = findComposerSlot();
     if (!found) {
       if (bar.isConnected) bar.remove();

@@ -175,7 +175,10 @@ pub async fn run_session(ws_url: &str) -> Result<()> {
                                         stats::read_stats(Some("observer-white-dragon-v1"))
                                     } else {
                                         tokio::task::spawn_blocking(move || {
-                                            stats::read_stats(thread_id.as_deref())
+                                            stats::read_stats(thread_id.as_deref()).map(|mut stats| {
+                                                crate::quota::merge(&mut stats);
+                                                stats
+                                            })
                                         })
                                         .await
                                         .ok()
