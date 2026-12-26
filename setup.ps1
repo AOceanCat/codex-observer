@@ -49,9 +49,9 @@ public static class CodexObsShellNotify {
 function Stop-LauncherAndCodex([bool]$StopCodex) {
     Get-Process -Name "Codex launcher" -ErrorAction SilentlyContinue | Where-Object { $_.Path -in @($DeployedExe,$LegacyExe) } | Stop-Process -Force
     if ($StopCodex) {
-        Get-Process -Name "ChatGPT" -ErrorAction SilentlyContinue | Where-Object {
-            $_.Path -like "*\WindowsApps\OpenAI.Codex_*\app\ChatGPT.exe" 
-        } | Stop-Process -Force
+        Get-Process -Name "ChatGPT", "codex" -ErrorAction SilentlyContinue | Where-Object {
+            $_.Path -like "*\WindowsApps\OpenAI.Codex_*\*"
+        } | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 800
     } else {
         Start-Sleep -Milliseconds 300
@@ -221,9 +221,17 @@ $Shortcut.WindowStyle = 1
 $Shortcut.Save()
 
 if (Test-Path -LiteralPath $ShortcutPath) {
-    [IO.File]::Replace($NewLink,$ShortcutPath,"$DeployedRoot\previous-link.bak")
+    $PrevLinkTmp = Join-Path $DesktopDir ("Observer-prev-" + [guid]::NewGuid() + ".lnk.tmp")
+    [IO.File]::Replace($NewLink,$ShortcutPath,$PrevLinkTmp)
+    Remove-Item -LiteralPath $PrevLinkTmp -Force -ErrorAction SilentlyContinue
 } else { [IO.File]::Move($NewLink,$ShortcutPath) }
-Write-Host "[5/5] Refreshing icons..."
+Write-Host "[5/5] 清理旧版散落文件并刷新桌面图标..."
+foreach ($f in @($DesktopLauncher, $LegacyExe, $LegacyIcon)) {
+    if (Test-Path -LiteralPath $f) {
+        Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue
+        Write-Host "  已清理旧文件: $f"
+    }
+}
 Refresh-ShellIcons
 
 if ($Relaunch) {

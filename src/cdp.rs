@@ -6,7 +6,8 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 const CDP_PROBE_TIMEOUT: Duration = Duration::from_millis(350);
-const CDP_HTTP_TIMEOUT: Duration = Duration::from_secs(3);
+const CDP_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+const CDP_HTTP_TIMEOUT: Duration = Duration::from_millis(1500);
 const CDP_HTTP_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -64,7 +65,7 @@ fn fetch_targets_from(addr: SocketAddr, debug_port: u16, deadline: Instant) -> R
     if remaining().is_zero() {
         bail!("CDP request timed out");
     }
-    let mut stream = TcpStream::connect_timeout(&addr, remaining())
+    let mut stream = TcpStream::connect_timeout(&addr, remaining().min(CDP_CONNECT_TIMEOUT))
         .with_context(|| format!("connect {addr}"))?;
     stream.set_write_timeout(Some(remaining()))?;
     let req = format!(

@@ -114,18 +114,24 @@ pub fn read_stats(thread_id: Option<&str>) -> Option<SessionStats> {
         });
     }
     // A new thread can exist before its first rollout. Keep account quotas available.
-    let mut stats = lookup(thread_id).unwrap_or_else(|| SessionStats {
+    let files = collect_rollout_files_root();
+    let mut stats = lookup_in(thread_id, &files).unwrap_or_else(|| SessionStats {
         thread_id: thread_id.filter(|id| !id.is_empty()).map(str::to_owned),
         ..Default::default()
     });
     stats.fallback = thread_id.is_none_or(|x| x.trim().is_empty());
     if let Some(root) = codex_sessions_dir() {
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
-        let [five, week] = global_quota(&root, now);
-        stats.five = (five.reset > now).then_some(five.left);
-        stats.week = (week.reset > now).then_some(week.left);
-        stats.five_reset = (five.reset > now).then_some(five.reset);
-        stats.week_reset = (week.reset > now).then_some(week.reset);
+        let [five, week] = global_quota_from(&files, now);
+        let active_at = stats.stamp.as_deref().and_then(parse_iso_ms).and_then(|x| u64::try_from(x).ok()).unwrap_or(0);
+        if five.reset > now && (stats.five.is_none() || five.at >= active_at) {
+            stats.five = Some(five.left);
+            stats.five_reset = Some(five.reset);
+        }
+        if week.reset > now && (stats.week.is_none() || week.at >= active_at) {
+            stats.week = Some(week.left);
+            stats.week_reset = Some(week.reset);
+        }
         let index = root.with_file_name("session_index.jsonl");
         let revision = fs::metadata(&index)
             .ok()
@@ -148,8 +154,7 @@ pub fn read_stats(thread_id: Option<&str>) -> Option<SessionStats> {
         let names = File::open(index)
             .map(|f| read_names(BufReader::new(f)))
             .unwrap_or_default();
-        let mut all = Vec::new();
-        collect_rollout_files(&root, &mut all);
+        let mut all = files;
         all.sort_by_key(|f| std::cmp::Reverse(f.1));
         for (path, _, _) in all {
             let Some(id) = rollout_thread(&path) else { continue };
@@ -229,39 +234,54 @@ fn resumed_rollout_id() {
     }
 }
 
-fn lookup(thread_id: Option<&str>) -> Option<SessionStats> {
-    let root = codex_sessions_dir()?;
+fn collect_rollout_files_root() -> Vec<(PathBuf, SystemTime, u64)> {
+    let Some(root) = codex_sessions_dir() else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    collect_rollout_files(&root, &mut files);
+    files
+}
+
+fn lookup_in(thread_id: Option<&str>, files: &[(PathBuf, SystemTime, u64)]) -> Option<SessionStats> {
+    if files.is_empty() {
+        return None;
+    }
     let target_id = thread_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase());
 
-    let mut files = Vec::new();
-    collect_rollout_files(&root, &mut files);
-    if files.is_empty() {
-        return None;
-    }
+    let mut sorted: Vec<&(PathBuf, SystemTime, u64)> = files.iter().collect();
+    sorted.sort_by(|a, b| b.1.cmp(&a.1));
 
-    // Sort newest first
-    files.sort_by(|a, b| b.1.cmp(&a.1));
-
-    // If a specific thread_id is requested, match by filename first
+    // If a specific thread_id is requested, compare matching segments by latest event timestamp / mtime.
     if let Some(ref tid) = target_id {
-        for (path, mtime, len) in &files {
+        let mut best: Option<(i64, SystemTime, SessionStats)> = None;
+        for (path, mtime, len) in sorted {
             if rollout_thread(path).is_some_and(|id| id.eq_ignore_ascii_case(tid)) {
                 if let Some((stats, _)) = load_or_cache(path, *len, *mtime) {
-                    if stats.thread_id.as_deref().is_none_or(|id|id.eq_ignore_ascii_case(tid)) {
-                        return Some(stats);
+                    if stats.thread_id.as_deref().is_none_or(|id| id.eq_ignore_ascii_case(tid)) {
+                        let stamp_ms = stats.stamp.as_deref().and_then(parse_iso_ms).unwrap_or(0);
+                        let better = match &best {
+                            None => true,
+                            Some((best_ms, best_mtime, _)) => {
+                                (stamp_ms, *mtime) > (*best_ms, *best_mtime)
+                            }
+                        };
+                        if better {
+                            best = Some((stamp_ms, *mtime, stats));
+                        }
                     }
                 }
             }
         }
-        return None;
+        return best.map(|(_, _, s)| s);
     }
 
     // Fallback: latest non-subagent rollout file (with real token usage if available)
     let mut fallback: Option<SessionStats> = None;
-    for (path, mtime, len) in files.iter().take(20) {
+    for (path, mtime, len) in sorted.into_iter().take(20) {
         if let Some((stats, is_subagent)) = load_or_cache(path, *len, *mtime) {
             if !is_subagent {
                 if stats.state == "busy" || stats.state == "wait" { return Some(stats); }
@@ -342,6 +362,24 @@ fn text_tokens(text: &str) -> u64 {
     mem.insert(key, n);
     n
 }
+fn has_rule_wrapper(v: &Value) -> bool {
+    let check_str = |s: &str| {
+        let t = s.trim_start();
+        t.starts_with("<environment_context>")
+            || t.starts_with("<INSTRUCTIONS>")
+            || t.starts_with("# AGENTS.md instructions")
+    };
+    match v {
+        Value::String(s) => check_str(s),
+        Value::Array(arr) => arr.iter().any(has_rule_wrapper),
+        Value::Object(_) => ["text", "content"]
+            .iter()
+            .filter_map(|k| v.get(k))
+            .any(has_rule_wrapper),
+        _ => false,
+    }
+}
+
 fn payload_tokens(v: &Value) -> u64 {
     match v {
         Value::String(t) => text_tokens(t),
@@ -405,7 +443,44 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
             if has_activity && !has_boundary { stats.compactions += 1; }
             has_boundary = true;
             stats.parts = [0; 8];
-            if let Some(p) = payload { stats.parts[7] = payload_tokens(&p["message"]); }
+            if let Some(p) = payload {
+                if let Some(items) = p["replacement_history"].as_array().filter(|a| !a.is_empty()) {
+                    for item in items {
+                        let itype = item["type"].as_str().unwrap_or("");
+                        let role = item["role"].as_str().unwrap_or("");
+                        let tok = payload_tokens(item);
+                        if tok == 0 {
+                            continue;
+                        }
+                        match itype {
+                            "message" => {
+                                if matches!(role, "system" | "developer") {
+                                    stats.parts[0] += tok;
+                                } else if role == "user" && has_rule_wrapper(item) {
+                                    stats.parts[5] += tok;
+                                } else {
+                                    stats.parts[7] += tok;
+                                }
+                            }
+                            "function_call"
+                            | "function_call_output"
+                            | "custom_tool_call"
+                            | "custom_tool_call_output"
+                            | "web_search_call" => {
+                                stats.parts[6] += tok;
+                            }
+                            "additional_tools" => {
+                                stats.parts[0] += tok;
+                            }
+                            _ => {
+                                stats.parts[7] += tok;
+                            }
+                        }
+                    }
+                } else {
+                    stats.parts[7] = payload_tokens(&p["message"]);
+                }
+            }
             continue;
         }
         if (top_type == "event_msg" && matches!(kind,"task_started"|"user_message"|"agent_message"))
@@ -484,9 +559,7 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
                 if group != 1 {
                     let part = if group == 0 {
                         0
-                    } else if line.contains("<environment_context>")
-                        || line.contains("<INSTRUCTIONS>")
-                    {
+                    } else if p["role"].as_str() == Some("user") && has_rule_wrapper(p) {
                         5
                     } else {
                         7
@@ -512,6 +585,12 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
                     let a = p["arguments"]
                         .as_str()
                         .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .or_else(|| {
+                            p["input"]
+                                .as_str()
+                                .filter(|s| s.trim_start().starts_with('{'))
+                                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        })
                         .unwrap_or(Value::Null);
                     let raw_cmd = a["cmd"]
                         .as_str()
@@ -636,7 +715,9 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
                             }
                         }
                     }
-                    if name == "exec" && !refs.is_empty() {
+                    if matches!(name, "exec" | "exec_command" | "shell" | "shell_command")
+                        && !refs.is_empty()
+                    {
                         let group = if refs.iter().any(|x| x.1) { 2 } else { 0 };
                         stats.activity[g][0] -= 1;
                         stats.activity[g][1] -= tokens;
@@ -1131,11 +1212,16 @@ impl QuotaLog {
         Ok(())
     }
 }
+#[cfg(test)]
 fn global_quota(root: &Path, now: u64) -> [Reading; 2] {
-    static LOGS: LazyLock<Mutex<HashMap<PathBuf, QuotaLog>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
     let mut files = Vec::new();
     collect_rollout_files(root, &mut files);
+    global_quota_from(&files, now)
+}
+
+fn global_quota_from(files: &[(PathBuf, SystemTime, u64)], now: u64) -> [Reading; 2] {
+    static LOGS: LazyLock<Mutex<HashMap<PathBuf, QuotaLog>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
     let mut logs = LOGS.lock().unwrap_or_else(|e| e.into_inner());
     let mut best = [Reading::default(); 2];
     for (path, time, len) in files {
@@ -1146,10 +1232,11 @@ fn global_quota(root: &Path, now: u64) -> [Reading; 2] {
             + 8 * 86400
             < now
         {
+            logs.remove(path);
             continue;
         }
         let log = logs.entry(path.clone()).or_default();
-        let _ = log.update(&path, len, time, now);
+        let _ = log.update(path, *len, *time, now);
         for (dst, val) in best.iter_mut().zip(log.values) {
             if val.reset > now && val.at > dst.at {
                 *dst = val
@@ -1254,4 +1341,22 @@ fn qa_compaction_and_rate() {
     let s=parse_rollout_file(&path).unwrap().0;
     fs::remove_file(path).unwrap();
     assert_eq!((s.compactions,s.previous_speed,s.speed),(2,Some(30.),None));
+}
+
+#[test]
+fn qa_replacement_history_and_rule_classification() {
+    let path = std::env::temp_dir().join(format!("observer-rh-{}.jsonl", std::process::id()));
+    let data = r#"{"type":"event_msg","payload":{"type":"task_started"}}
+{"type":"compacted","payload":{"message":"","replacement_history":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"system prompt text"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>\n  <cwd>C:/repo</cwd>\n</environment_context>"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"hello world"}]}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Let us inspect <INSTRUCTIONS> in code."}]}}
+{"type":"response_item","payload":{"type":"custom_tool_call","name":"exec_command","input":"{\"cmd\":\"cat src/main.rs\"}"}}
+"#;
+    fs::write(&path, data).unwrap();
+    let s = parse_rollout_file(&path).unwrap().0;
+    fs::remove_file(path).unwrap();
+    assert!(s.parts[0] > 0, "developer instructions should stay in parts[0]");
+    assert!(s.parts[5] > 0, "user <environment_context> should map to parts[5]");
+    assert!(s.parts[7] > 2, "assistant mentioning <INSTRUCTIONS> should stay in parts[7]");
+    assert_eq!(s.files[0].0, "main.rs");
+    assert_eq!(s.activity[0][0], 1, "exec_command reading main.rs should classify as read");
 }

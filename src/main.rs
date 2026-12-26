@@ -46,6 +46,11 @@ fn init_log(dir: &Path) {
     *LOG_FILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(log_path);
 }
 
+fn init_log_append(dir: &Path) {
+    let log_path = dir.join("launcher.log");
+    *LOG_FILE.lock().unwrap_or_else(|e| e.into_inner()) = Some(log_path);
+}
+
 #[cfg(windows)]
 fn acquire_single_instance_mutex() -> bool {
     use std::ffi::OsStr;
@@ -83,6 +88,7 @@ fn focus_existing_codex_window() {
     unsafe extern "system" {
         fn EnumWindows(cb: extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
         fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetWindow(hwnd: isize, cmd: u32) -> isize;
         fn GetWindowTextLengthW(hwnd: isize) -> i32;
         fn GetWindowTextW(hwnd: isize, buf: *mut u16, max_count: i32) -> i32;
         fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
@@ -90,6 +96,8 @@ fn focus_existing_codex_window() {
         fn IsIconic(hwnd: isize) -> i32;
         fn SetForegroundWindow(hwnd: isize) -> i32;
     }
+
+    const GW_OWNER: u32 = 4;
 
     unsafe extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
@@ -128,7 +136,7 @@ fn focus_existing_codex_window() {
 
     extern "system" fn enum_cb(hwnd: isize, lparam: isize) -> i32 {
         unsafe {
-            if IsWindowVisible(hwnd) == 0 {
+            if IsWindowVisible(hwnd) == 0 || GetWindow(hwnd, GW_OWNER) != 0 {
                 return 1;
             }
             let title_len = GetWindowTextLengthW(hwnd);
@@ -168,12 +176,15 @@ fn focus_existing_codex_window() {}
 
 #[tokio::main]
 async fn main() {
+    let dir = state_dir();
     // Mode 1: Invoked inside MSIX package context via Invoke-CommandInDesktopPackage
-    if let Some(code) = packaged_launch::run_packaged_exec_if_invoked() {
-        std::process::exit(code);
+    if std::env::args_os().nth(1).is_some_and(|a| a == packaged_launch::PACKAGED_EXEC_FLAG) {
+        init_log_append(&dir);
+        if let Some(code) = packaged_launch::run_packaged_exec_if_invoked() {
+            std::process::exit(code);
+        }
     }
 
-    let dir = state_dir();
     init_log(&dir);
 
     if !acquire_single_instance_mutex() {

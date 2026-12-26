@@ -279,10 +279,10 @@ dialog::backdrop{backdrop-filter:blur(5px)}
         $('header button').onclick=()=>modal.close();
         modal.onclick=e=>{if(e.target===modal){const r=modal.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)modal.close()}};
         $('select').onchange=()=>this.pick($('select').value);
-        modal.onclose=()=>{if(modal.open)return;clearInterval(this.timer);this.selected='';this.other=null;this.seq=(this.seq||0)+1};
+        modal.onclose=()=>{if(modal.open)return;clearInterval(this.timer);this.selected='';this.other=null;this.paintKey='';this.seq=(this.seq||0)+1};
         root.querySelector('summary').onclick=e=>{
           e.preventDefault();e.stopPropagation();if(modal.open)return;
-          clearInterval(this.timer);this.selected="";this.other=null;modal.showModal();this.paint();
+          clearInterval(this.timer);this.selected="";this.other=null;this.paintKey='';modal.showModal();this.paint();
           this.timer=setInterval(()=>{this.clock();this.short()},1000)
         };
         this.update({});
@@ -290,10 +290,10 @@ dialog::backdrop{backdrop-filter:blur(5px)}
       disconnectedCallback(){clearInterval(this.timer);if(this.modal.open)this.modal.close()}
       async pick(id){
         const seq=this.seq=(this.seq||0)+1;
-        this.modal.querySelector("main").scrollTop=0;this.selected=id;this.other=null;this.paint();
+        this.paintKey='';this.modal.querySelector("main").scrollTop=0;this.selected=id;this.other=null;this.paint();
         if(!id)return;
         const stats=await readStats(id);
-        if(seq===this.seq){this.other=stats?.thread_id===id?stats:{};this.paint()}
+        if(seq===this.seq){this.paintKey='';this.other=stats?.thread_id===id?stats:{};this.paint()}
       }
       left(d,k){
         const t=d[k+'_reset'];
@@ -304,6 +304,32 @@ dialog::backdrop{backdrop-filter:blur(5px)}
       }
       paint(){
         const m=this.modal;if(!m.open)return;
+        const activeSelection=this.shadowRoot.getSelection?.()||document.getSelection?.();
+        if(activeSelection&&!activeSelection.isCollapsed&&m.contains(activeSelection.anchorNode))return;
+        const d=this.selected?this.other:this.data;
+        const live=this.data;
+        const paintKey=JSON.stringify([
+          this.selected,
+          this.toolView,
+          Boolean(this.other),
+          d?.thread_id,
+          d?.stamp,
+          d?.state,
+          d?.turns,
+          d?.steps,
+          d?.total,
+          d?.used,
+          d?.capacity,
+          d?.compactions,
+          d?.speed,
+          live?.five,
+          live?.week,
+          live?.five_reset,
+          live?.week_reset,
+          live?.recent?.length,
+        ]);
+        if(this.paintKey===paintKey)return;
+        this.paintKey=paintKey;
         const box=m.querySelector('section'),sel=m.querySelector('select');
         const list=[...new Set([...(this.data.recent||[]),this.selected].filter(Boolean))];
         const names={...this.other?.titles,...this.data.titles};
@@ -327,8 +353,6 @@ dialog::backdrop{backdrop-filter:blur(5px)}
         }
         sel.value=this.selected||'';
         sel.title=sel.selectedOptions[0]?.title||'切换会话';
-        const d=this.selected?this.other:this.data;
-        const live=this.data;
         const main=m.querySelector('main'),scroll=main.scrollTop;
         const el=(host,tag,text='',cls='')=>{const x=document.createElement(tag);x.className=cls;x.textContent=text;host.append(x);return x};
         const footer=m.querySelector('footer'),hist=m.querySelector('.history'),offset=hist.scrollTop;
@@ -524,10 +548,12 @@ dialog::backdrop{backdrop-filter:blur(5px)}
     }
 
     const activeThread = document.querySelector(
-      '[aria-current="page"][href*="/"], [data-active="true"][data-thread-id], [data-thread-id][aria-selected="true"]'
+      '[data-app-action-sidebar-thread-active="true"][data-app-action-sidebar-thread-id], [aria-current="page"][data-app-action-sidebar-thread-id], [data-sidebar-archive-thread-id][aria-current="page"], [aria-current="page"][href*="/"], [data-active="true"][data-thread-id], [data-thread-id][aria-selected="true"]'
     );
     if (activeThread) {
       const raw =
+        activeThread.getAttribute("data-app-action-sidebar-thread-id") ||
+        activeThread.getAttribute("data-sidebar-archive-thread-id") ||
         activeThread.getAttribute("data-thread-id") ||
         activeThread.getAttribute("href") ||
         "";
@@ -1605,9 +1631,11 @@ function mountDragon(bar,readStats){
    const files=add(body,'details','');add(files,'summary','替换表情和音效');
    [...frames,'sound-press','sound-release','sound-combo_chime','sound-review_alert'].forEach((id,i)=>{
      const l=add(files,'label',['待机','思考','被戳','完成','等待','眨眼','按下','松开','庆祝','提醒'][i]);
-     const input=add(l,'input','');input.type='file';input.accept=i<6?'image/png,image/webp':'audio/wav,audio/mpeg,audio/ogg';
+     const input=add(l,'input','');input.type='file';input.accept=i<6?'image/png,image/webp':'audio/wav,audio/wave,audio/x-wav,audio/mpeg,audio/mp3,audio/ogg,.wav,.mp3,.ogg';
      const change=async file=>{
-       if(file&&(file.size>4194304||!input.accept.split(',').includes(file.type))){input.value='';return note.textContent='请选用支持的格式，单个文件不超过 4 MB'}
+       const validExt=i<6?/\.(png|webp)$/i.test(file?.name||''):/\.(wav|mp3|ogg)$/i.test(file?.name||'');
+       const validType=file&&input.accept.split(',').includes(file.type);
+       if(file&&(file.size>4194304||(!validType&&!validExt))){input.value='';return note.textContent='请选用支持的格式，单个文件不超过 4 MB'}
        try{await dbAsset(id,file);useFile(id,file);note.textContent='已保存'}catch{note.textContent='无法保存文件'}
      };
      input.onchange=()=>{if(input.files[0])change(input.files[0])};add(l,'button','还原').onclick=e=>{e.preventDefault();input.value='';change(null)}
@@ -1704,14 +1732,21 @@ function mountDragon(bar,readStats){
     const id = detectThreadId();
 
     if (activeThread !== id) {
+      const sameResolved =
+        Boolean(id) &&
+        Boolean(bar.data?.thread_id) &&
+        bar.data.thread_id.toLowerCase() === id.toLowerCase();
       generation++;
       activeThread = id;
-      if(bar.modal?.open)bar.modal.close();
-      bar.update({});dragon.update({});
       pending = false;
       due = 0;
-      const details = bar.shadowRoot?.querySelector("details");
-      if (details) details.open = false;
+      if (!sameResolved) {
+        if (bar.modal?.open) bar.modal.close();
+        bar.update({});
+        dragon.update({});
+        const details = bar.shadowRoot?.querySelector("details");
+        if (details) details.open = false;
+      }
     }
 
     if (bar.parentElement !== slot || slot.lastElementChild !== bar) {
