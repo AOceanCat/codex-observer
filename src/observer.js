@@ -776,7 +776,15 @@ function mountDragon(bar,readStats){
   color: #3b4b8c;
   line-height: 1.2;
 }
+#gn.is-turn-done .gn-thought-hit {
+  white-space: nowrap;
+  border-radius: 50%;
+  width: 92%;
+  left: 4%;
+}
+#gn.is-turn-done .gn-th-sub { font-weight: 500; }
 .gn-th-hero {
+  color: #4fba83;
   font-size: calc(21px * var(--gn-bubble-scale, 1) * var(--gn-bubble-font-scale, 1));
   font-weight: 900;
   line-height: 1.1;
@@ -1118,7 +1126,6 @@ function mountDragon(bar,readStats){
    }
    updatePetPoseDom()
  }
- function spark(x,y,big){spawnParticles(x,y,big)}
  function playPokeReleaseSound(combo){sound(combo?'combo_chime':'release')}
  function refreshTelemetry(){if(stage==='info')renderThoughtBubbleContent(false)}
  function syncPanelVisibility(){panel.hidden=!mode;gn.classList.toggle('is-panel-open',!!mode)}
@@ -1127,9 +1134,7 @@ function mountDragon(bar,readStats){
    clearReviewBubbleTimer();clearPokeBubbleTimer();clearTurnBubbleTimer();
    hud.bubbleStage=0;hud.currentDialogue='';hud.turnSummary=null;
    if(s==='done'){
-     const {fiveH,weekly,conv}=getQuotaMetrics();
-     const delta=i=>Number.isFinite(d.delta?.[i])?+d.delta[i].toFixed(2):null;
-     showTurnCompletionBubble({groupShort:'Codex',delta5h:delta(0),deltaWeek:delta(1),rem5h:fiveH.remainingPct,remWeek:weekly.remainingPct,deltaTokens:d.turn_tokens,ctxPct:conv.contextPct});
+     showTurnCompletionBubble(d);
      return
    }
    if(s==='review'){
@@ -1327,6 +1332,7 @@ function mountDragon(bar,readStats){
       const root = gn;
       if (!root) return;
       root.classList.toggle('is-bubble-open', hud.bubbleStage > 0);
+      root.classList.toggle('is-turn-done', hud.bubbleStage === 3);
       root.classList.toggle('is-bubble-passthrough', hud.bubbleStage === 4);
       const hit = root.querySelector('.gn-thought-hit');
       if (hud.bubbleStage === 0) {
@@ -1424,29 +1430,19 @@ function mountDragon(bar,readStats){
         }
         if (hud.bubbleStage === 3 && hud.turnSummary) {
           const ts = hud.turnSummary;
-          let heroText = ts.delta5h==null&&ts.deltaWeek==null?'本轮完成':'额度无可见变化';
-          let heroCol = '#10b981';
-          if (typeof ts.delta5h === 'number' && ts.delta5h > 0) {
-            heroText = `5h -${ts.delta5h}%`;
-            heroCol = ts.delta5h >= 5 ? '#ef4444' : '#7c3aed';
-          } else if (typeof ts.deltaWeek === 'number' && ts.deltaWeek > 0) {
-            heroText = `周 -${ts.deltaWeek}%`;
-            heroCol = ts.deltaWeek >= 5 ? '#ef4444' : '#7c3aed';
-          }
-          const remParts = [];
-          if (ts.rem5h !== null) remParts.push(`5h 剩 ${ts.rem5h}%`);
-          if (ts.remWeek !== null) remParts.push(`周剩 ${ts.remWeek}%`);
-          const tokParts = [];
-          if (ts.deltaTokens > 0) tokParts.push(`本轮 +${fmtTok(ts.deltaTokens)} tok`);
-          if (ts.ctxPct !== null) tokParts.push(`上下文 ${ts.ctxPct}%`);
+          const used=ts.delta?.[0];
+          const heroText = !Number.isFinite(used) || used < 0 ? '暂无读数'
+            : used < 0.1 ? '额度 <0.1%' : `额度 ${+used.toFixed(2)}%`;
+          const tokens = Number.isFinite(ts.turn_tokens) ? `+${fmtTok(ts.turn_tokens)} tok` : '—';
+          const context = conv.contextPct === null ? '—' : `${conv.contextPct}%`;
           const rawTurnSec = Number(hud.prefs.turnCostAutoHideSec);
           const turnSec = Number.isFinite(rawTurnSec) ? (rawTurnSec <= 0 ? 0 : Math.min(60, Math.round(rawTurnSec))) : 10;
           const turnHint = turnSec <= 0 ? '手动点击关闭' : `${turnSec}秒后自动关闭 · 点击关闭`;
           return `
-            <div class="gn-th-label">对话完成 · ${esc(ts.groupShort)}</div>
-            <div class="gn-th-hero" style="color:${heroCol};">${esc(heroText)}</div>
-            ${remParts.length ? `<div class="gn-th-sub">${esc(remParts.join(' · '))}</div>` : ''}
-            ${tokParts.length ? `<div class="gn-th-sub">${esc(tokParts.join(' · '))}</div>` : ''}
+            <div class="gn-th-label">对话完成 · ${esc(activeGrp.label)}</div>
+            <div class="gn-th-hero" title="本轮 5h 总额度消耗（按账户读数差计算）">${esc(heroText)}</div>
+            <div class="gn-th-sub">5h 剩 ${esc(left('five'))} · 周剩 ${esc(left('week'))}</div>
+            <div class="gn-th-sub">本轮 ${esc(tokens)} · 上下文 ${esc(context)}</div>
             <div class="gn-th-hint">${esc(turnHint)}</div>
           `;
         }
@@ -1691,7 +1687,7 @@ function mountDragon(bar,readStats){
    announced.set(d.thread_id,pendingFinish);
    if(announced.size>64)announced.delete(announced.keys().next().value);
    pendingFinish=null;
-   until=0;triggerCelebrate(2400);show('done');sound('combo_chime');spark(X+S/2,Y+S*.35,true)
+   until=0;triggerCelebrate(2400);show('done');sound('combo_chime')
  }
  function update(data){
    if(!data)return;
@@ -1701,6 +1697,9 @@ function mountDragon(bar,readStats){
    if(ended&&waiting){waiting=false;if(stage==="review")show("")}
    if(ended && announced.get(data.thread_id)!==data.completed_at)pendingFinish=data.completed_at;
    if(d.state==='busy'){pendingFinish=null;joy=0;if(stage==='done')show('')}
+   if(stage==='done'&&d.completed_at===hud.turnSummary?.completed_at){
+     hud.turnSummary=d; bubbleText()
+   }
    if(mode==='card')info();if(stage==='info')bubbleText();tick()
  }
  listen(window,'resize',place);listen(document,'pointerdown',e=>{if(!e.composedPath().includes(host)&&mode)openPanel('')});

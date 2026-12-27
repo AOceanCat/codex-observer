@@ -90,13 +90,29 @@ window.addEventListener('load', async () => {
     stop.setAttribute('aria-label','停止');
     bar.parentElement.prepend(stop);
     stats.state='complete';
+    Object.assign(stats,{turn_tokens:740800,used:4830,capacity:10000,
+      five:73.5,week:34.2,delta:[0.05,0.5]});
     stats.completed_at=new Date().toISOString();
     await delay(1300);
     check(!dragon.querySelector('#gn').classList.contains('is-bubble-open'),'wait for stop button to clear');
     stop.remove();
     await delay(900);
     check(dragon.querySelector('#gn').dataset.pose==='grin','completed pose');
-    check(dragon.querySelector('.gn-thought-hit').textContent.includes('对话完成'),'completion bubble');
+    const hit=dragon.querySelector('.gn-thought-hit');
+    const lines=()=>Array.from(hit.children,el=>el.textContent);
+    check(lines().join('|')==='对话完成 · Codex|额度 <0.1%|5h 剩 73.5% · 周剩 34.2%|本轮 +740.8K tok · 上下文 48.3%|10秒后自动关闭 · 点击关闭','completion summary');
+    check(hit.scrollHeight<=hit.clientHeight && hit.scrollWidth<=hit.clientWidth,'summary fits');
+    stats.delta=[2,0.5];
+    await delay(1300);
+    check(lines()[1]==='额度 2%','refresh 5h usage');
+    Object.assign(stats,{delta:[null,2],five_reset:1,capacity:0,turn_tokens:null});
+    await delay(1300);
+    check(lines()[1]==='暂无读数' && lines()[2]==='5h 剩 待更新 · 周剩 34.2%' &&
+      lines()[3]==='本轮 — · 上下文 —','missing readings and expired quota');
+    hit.click();
+    check(!dragon.querySelector('#gn').classList.contains('is-bubble-open'),'dismiss completion');
+    pet.click();
+    check(hit.querySelector('.gn-th-quota-card') && !hit.textContent.includes('对话完成'),'quota after completion');
     window.__codexObserverCleanup();
     check(!document.querySelector('#observer-white-dragon,[data-codex-observer]'),'cleanup');
   } catch(e) { failures.push(e.message); }

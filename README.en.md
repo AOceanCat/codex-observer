@@ -2,7 +2,7 @@
 
 ![Codex Observer for Windows · Live quota tracking with a white dragon desktop companion](docs/media/social-preview.png)
 
-[![Download v1.1.3 for Windows x64](docs/media/download.svg)](https://github.com/AOceanCat/codex-observer/releases/download/v1.1.3/codex-observer-v1.1.3-windows-x64.zip) [![AGPL-3.0-only](docs/media/license.svg)](LICENSE)
+[![Download v1.1.4 for Windows x64](docs/media/download.svg)](https://github.com/AOceanCat/codex-observer/releases/download/v1.1.4/codex-observer-v1.1.4-windows-x64.zip) [![AGPL-3.0-only](docs/media/license.svg)](LICENSE)
 
 **Codex Observer** is an unofficial local plugin for the Codex desktop app on Windows. Click the white dragon to see **your remaining five-hour and weekly quotas**. Pin both percentages below the message box to watch them change as you work.
 
@@ -10,6 +10,7 @@
 
 ## Meet the white dragon
 
+- **After each turn**, the bubble shows estimated 5-hour quota usage, both remaining quotas, tokens for the turn and context usage. Click to dismiss it or wait 10 seconds by default. Concurrent tasks and rounding can affect the estimate.
 - **Click** to see both quotas. Click again for a line of dialogue, then once more to dismiss the bubble.
 - **Right-click** for usage details and settings. Change the artwork, adjust the sound or turn off alerts. Drag the dragon to move her.
 - **Middle-click** the dragon or click the stats bar to open the inspector. Select **常显剩余额度** to keep both quotas visible.
@@ -45,7 +46,7 @@ Designed for the **Windows x64 MSIX build of ChatGPT / Codex**. The original `Ch
 > [!IMPORTANT]
 > Save your work first. Installation and removal both close and restart the app. The launcher opens local debugging port `9229`. Other programs on your machine may be able to access app contents through it. Use this plugin only on a trusted computer and keep the port off the network.
 
-1. [Download the Windows x64 ZIP for v1.1.3](https://github.com/AOceanCat/codex-observer/releases/download/v1.1.3/codex-observer-v1.1.3-windows-x64.zip) and extract the entire archive, including the hidden `.agents` and `.codex-plugin` folders.
+1. [Download the Windows x64 ZIP for v1.1.4](https://github.com/AOceanCat/codex-observer/releases/download/v1.1.4/codex-observer-v1.1.4-windows-x64.zip) and extract the entire archive, including the hidden `.agents` and `.codex-plugin` folders.
 2. In the `codex-observer` folder, double-click **`双击安装观察窗插件.bat`**. Use the same installer to upgrade an existing copy.
 3. After the app restarts, open a conversation and look below the message box. Keep using your original desktop shortcut.
 
@@ -56,7 +57,7 @@ Designed for the **Windows x64 MSIX build of ChatGPT / Codex**. The original `Ch
 
 - The default installation folder is `%USERPROFILE%\.codex\plugins\local-marketplaces\codex-observer-local`. The original shortcut is saved there as `ChatGPT.lnk.orig.bak`. If set, `CODEX_HOME` replaces the default `.codex` root.
 - The installer registers the local marketplace and enables the plugin in `config.toml`. It points the desktop shortcut to the plugin’s `runtime\Codex launcher.exe`. The launcher loads the interface over a local debugging connection without modifying signed files in WindowsApps.
-- Run this command in PowerShell from the extracted folder and compare the result with [SHA256SUMS for v1.1.3](https://github.com/AOceanCat/codex-observer/blob/v1.1.3/SHA256SUMS). You can also [build from source](docs/BUILD.md).
+- Run this command in PowerShell from the extracted folder and compare the result with [SHA256SUMS for v1.1.4](https://github.com/AOceanCat/codex-observer/blob/v1.1.4/SHA256SUMS). You can also [build from source](docs/BUILD.md).
 
 ```powershell
 Get-FileHash -Algorithm SHA256 'plugins/codex-observer/runtime/Codex launcher.exe'

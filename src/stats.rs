@@ -961,6 +961,16 @@ impl RolloutParser {
                 *start = stats.total;
                 *baseline = [stats.five, stats.week];
                 *resets = [stats.five_reset, stats.week_reset];
+                // Do not attribute an idle gap to this turn. If the prior sample
+                // is stale, establish a baseline from this turn's first reading.
+                if let Some(begin) = ts.and_then(parse_iso_ms).and_then(|v| u64::try_from(v).ok()) {
+                    for (i, at) in [stats.five_at, stats.week_at].into_iter().enumerate() {
+                        if at > begin || begin.saturating_sub(at) > 60_000 {
+                            baseline[i] = None;
+                            resets[i] = None;
+                        }
+                    }
+                }
                 stats.delta = [None, None];
                 stats.previous_speed = stats.speed.take();
                 *request_output = 0;
@@ -1053,6 +1063,7 @@ impl RolloutParser {
                     }
                 };
                 let before = (stats.five, stats.week, stats.five_reset, stats.week_reset);
+                let mut observed = [false; 2];
                 for k in ["primary", "secondary"] {
                     let q = &rl[k];
                     let Some(n) = q["used_percent"].as_f64() else {
@@ -1064,11 +1075,13 @@ impl RolloutParser {
                     if reset.is_none_or(|r| r <= event_at / 1000) { continue; }
                     match q["window_minutes"].as_u64() {
                         Some(300) if event_at >= stats.five_at => {
+                            observed[0] = true;
                             stats.five = left;
                             stats.five_reset = reset;
                             stats.five_at = event_at;
                         }
                         Some(10080) if event_at >= stats.week_at => {
+                            observed[1] = true;
                             stats.week = left;
                             stats.week_reset = reset;
                             stats.week_at = event_at;
@@ -1094,6 +1107,14 @@ impl RolloutParser {
                 .into_iter()
                 .enumerate()
                 {
+                    if !observed[i] || turn_start_output.is_none() {
+                        continue;
+                    }
+                    if baseline[i].is_none() {
+                        baseline[i] = left;
+                        resets[i] = reset;
+                        continue;
+                    }
                     stats.delta[i] = if resets[i] == reset {
                         baseline[i].zip(left).and_then(|(a, b)| (a >= b).then_some(a - b))
                     } else {
@@ -1684,4 +1705,25 @@ fn qa_quoted_windows_file_arguments() {
     let stats = parser.snapshot().0;
     assert!(stats.references.iter().any(|(f,r,w,_)| f=="my file.rs" && (*r,*w)==(1,0)));
     assert!(stats.references.iter().any(|(f,r,w,_)| f=="out file.md" && (*r,*w)==(0,1)));
+}
+
+#[test]
+fn turn_delta_excludes_idle_gap_and_missing_windows() {
+    let mut p = RolloutParser::default();
+    let sample = |sec, used, reset| serde_json::json!({
+        "timestamp":format!("1970-01-01T00:02:{sec:02}Z"),
+        "type":"event_msg","payload":{"type":"token_count","rate_limits":{
+            "primary":{"window_minutes":300,"used_percent":used,"resets_at":reset}
+        }}
+    }).to_string();
+    p.stats.five = Some(95.);
+    p.stats.five_at = 1000;
+    p.stats.five_reset = Some(500);
+    p.parse_line(r#"{"timestamp":"1970-01-01T00:02:00Z","type":"event_msg","payload":{"type":"task_started"}}"#);
+    p.parse_line(&sample(1, 25, 500));
+    assert_eq!(p.stats.delta, [None, None]);
+    p.parse_line(&sample(2, 28, 500));
+    assert_eq!(p.stats.delta, [Some(3.), None]);
+    p.parse_line(&sample(3, 1, 900));
+    assert_eq!(p.stats.delta, [None, None]);
 }
