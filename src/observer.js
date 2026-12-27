@@ -1431,8 +1431,9 @@ function mountDragon(bar,readStats){
         if (hud.bubbleStage === 3 && hud.turnSummary) {
           const ts = hud.turnSummary;
           const used=ts.delta?.[0];
+          // Subtracting two percentages can put an exact 0.1 just below the threshold.
           const heroText = !Number.isFinite(used) || used < 0 ? '暂无读数'
-            : used < 0.1 ? '额度 <0.1%' : `额度 ${+used.toFixed(2)}%`;
+            : used < 0.1 - 1e-12 ? '额度 <0.1%' : `额度 ${+used.toFixed(2)}%`;
           const tokens = Number.isFinite(ts.turn_tokens) ? `+${fmtTok(ts.turn_tokens)} tok` : '—';
           const context = conv.contextPct === null ? '—' : `${conv.contextPct}%`;
           const rawTurnSec = Number(hud.prefs.turnCostAutoHideSec);

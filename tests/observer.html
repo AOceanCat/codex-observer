@@ -102,6 +102,14 @@ window.addEventListener('load', async () => {
     const lines=()=>Array.from(hit.children,el=>el.textContent);
     check(lines().join('|')==='对话完成 · Codex|额度 <0.1%|5h 剩 73.5% · 周剩 34.2%|本轮 +740.8K tok · 上下文 48.3%|10秒后自动关闭 · 点击关闭','completion summary');
     check(hit.scrollHeight<=hit.clientHeight && hit.scrollWidth<=hit.clientWidth,'summary fits');
+    Object.assign(stats,{delta:[0,0],five:74,week:96,turn_tokens:71000,used:2750});
+    await delay(1300);
+    check(lines()[1]==='额度 <0.1%' && lines()[2]==='5h 剩 74% · 周剩 96%' &&
+      lines()[3]==='本轮 +71K tok · 上下文 27.5%','unchanged 5h reading after idle');
+    stats.delta=[74-73.9,0];
+    await delay(1300);
+    check(lines()[1]==='额度 0.1%','exact 0.1 threshold');
+    Object.assign(stats,{five:73.5,week:34.2});
     stats.delta=[2,0.5];
     await delay(1300);
     check(lines()[1]==='额度 2%','refresh 5h usage');

@@ -1111,6 +1111,13 @@ impl RolloutParser {
                         continue;
                     }
                     if baseline[i].is_none() {
+                        // A short turn may have only one sample after an idle gap.
+                        // An unchanged reading in the same window shows no visible
+                        // movement. Never attribute a change across the gap to it.
+                        let prior = if i == 0 { (before.0, before.2) } else { (before.1, before.3) };
+                        if reset.is_some() && prior == (left, reset) {
+                            stats.delta[i] = Some(0.);
+                        }
                         baseline[i] = left;
                         resets[i] = reset;
                         continue;
@@ -1705,6 +1712,25 @@ fn qa_quoted_windows_file_arguments() {
     let stats = parser.snapshot().0;
     assert!(stats.references.iter().any(|(f,r,w,_)| f=="my file.rs" && (*r,*w)==(1,0)));
     assert!(stats.references.iter().any(|(f,r,w,_)| f=="out file.md" && (*r,*w)==(0,1)));
+}
+
+#[test]
+fn short_turn_after_idle_reports_only_unchanged_same_window() {
+    for (prior, reset, expected) in [
+        (Some(74.), Some(500), Some(0.)),
+        (Some(76.), Some(500), None),
+        (Some(74.), Some(150), None),
+        (None, None, None),
+    ] {
+        let mut p = RolloutParser::default();
+        p.stats.five = prior;
+        p.stats.five_at = 37_000;
+        p.stats.five_reset = reset;
+        p.parse_line(r#"{"timestamp":"1970-01-01T00:02:00Z","type":"event_msg","payload":{"type":"task_started"}}"#);
+        p.parse_line(r#"{"timestamp":"1970-01-01T00:02:03Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":300,"used_percent":26,"resets_at":500}}}}"#);
+        p.parse_line(r#"{"timestamp":"1970-01-01T00:02:03Z","type":"event_msg","payload":{"type":"task_complete"}}"#);
+        assert_eq!(p.stats.delta, [expected, None]);
+    }
 }
 
 #[test]
