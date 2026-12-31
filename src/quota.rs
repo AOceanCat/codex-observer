@@ -78,7 +78,32 @@ fn apply(s: &mut SessionStats, values: Limits, time: u64) {
     }
 }
 
+// Keep account samples in memory so an idle gap or a single log event
+// doesn't discard the opening reading. Never count later turns as the end.
+use std::sync::atomic::{AtomicU64, Ordering};
+static REFRESH: AtomicU64 = AtomicU64::new(0);
+static SAMPLES: Mutex<Vec<Window>> = Mutex::new(Vec::new());
+
+fn measured(samples: &[Window], begin: u64, end: u64) -> Option<f64> {
+    let a = samples.iter().rev().find(|w| w.at <= begin && begin-w.at <= 65_000)?;
+    let b = samples.iter().find(|w| w.at >= end && w.at-end <= 10_000)?;
+    (end > begin && a.reset > b.at/1000 && a.reset.abs_diff(b.reset) <= 30
+        && a.left >= b.left).then_some(a.left-b.left)
+}
+
 pub fn merge(s: &mut SessionStats) {
+    if s.state == "complete" && s.delta[0].is_none()
+        && let Some(begin) = s.turn_begin_ms
+        && let Some(end) = s.completed_at.as_deref().and_then(crate::stats::parse_iso_ms)
+            .and_then(|v| u64::try_from(v).ok())
+        && now().checked_sub(end).is_some_and(|age| age < 30_000)
+    {
+        let samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+        s.delta[0] = measured(&samples, begin, end);
+        if samples.last().is_some_and(|w| w.at < end) && now().saturating_sub(end) < 9_000 {
+            REFRESH.fetch_max(end, Ordering::Relaxed);
+        }
+    }
     let values = *CACHE.lock().unwrap_or_else(|e| e.into_inner());
     apply(s, values, now());
 }
@@ -186,6 +211,11 @@ pub fn start() {
                 previous = Some(ok);
             }
             let delay = if ok {
+                if let Some(w) = values[0] {
+                    let mut samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+                    if samples.len() >= 512 { samples.remove(0); }
+                    samples.push(w);
+                }
                 *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = values;
                 retry = 15;
                 next_delay(values, now())
@@ -198,6 +228,7 @@ pub fn start() {
             let start = Instant::now();
             let deadline = now() + delay * 1000;
             while now() < deadline && start.elapsed().as_secs() < delay {
+                if ok && REFRESH.load(Ordering::Relaxed) > at { break; }
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
@@ -207,6 +238,15 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn completion_samples() {
+        let a = Window { left: 95., reset: 500, at: 1000 };
+        let b = Window { left: 92., reset: 506, at: 81000 };
+        assert_eq!(measured(&[a,b], 2000, 80000), Some(3.));
+        assert_eq!(measured(&[a,b], 2000, 70000), None);
+        assert_eq!(measured(&[a,b], 70000, 80000), None);
+        assert_eq!(measured(&[a,Window{reset:900,..b}], 2000, 80000), None);
+    }
     #[test]
     fn independent_windows_and_resets() {
         let result = json!({"rateLimits":{"limitId":"other"},"rateLimitsByLimitId":{"codex":{

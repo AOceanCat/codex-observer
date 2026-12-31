@@ -110,17 +110,32 @@ window.addEventListener('load', async () => {
     await delay(1300);
     check(lines()[1]==='额度 0.1%','exact 0.1 threshold');
     Object.assign(stats,{five:73.5,week:34.2});
+    stats.delta=[null,0.5];
+    await delay(1100);
+    check(lines()[1]==='额度 —%' && lines()[3]==='本轮 +71K tok · 上下文 27.5%','tokens until comparable readings arrive');
     stats.delta=[2,0.5];
     await delay(1300);
     check(lines()[1]==='额度 2%','refresh 5h usage');
     Object.assign(stats,{delta:[null,2],five_reset:1,capacity:0,turn_tokens:null});
     await delay(1300);
-    check(lines()[1]==='暂无读数' && lines()[2]==='5h 剩 待更新 · 周剩 34.2%' &&
+    check(lines()[1]==='额度 —%' && lines()[2]==='5h 剩 待更新 · 周剩 34.2%' &&
       lines()[3]==='本轮 — · 上下文 —','missing readings and expired quota');
     hit.click();
     check(!dragon.querySelector('#gn').classList.contains('is-bubble-open'),'dismiss completion');
     pet.click();
     check(hit.querySelector('.gn-th-quota-card') && !hit.textContent.includes('对话完成'),'quota after completion');
+    delete stats.five_reset; // Account refreshed after the expiry test.
+    const marker = document.querySelector('main [data-response-annotation-conversation]');
+    marker.hidden = true;
+    await pause();
+    check(bar.data.newChat && !bar.data.thread_id && bar.data.five===73.5 && bar.data.week===34.2,'new chat keeps only account readings');
+    for(const [key,value] of Object.entries({steps:'0 轮 0 步',speed:'0 tok/s',total:'0 tok',cache:'缓存命中 0%',ratio:'0%'}))
+      check(root.querySelector('#'+key).textContent===value,'new chat zero '+key);
+    await delay(1300);
+    check(bar.data.total===0 && !bar.data.completed_at,'poll never restores previous session');
+    marker.hidden = false;
+    await pause();
+    check(bar.data.thread_id===active && bar.data.total===stats.total,'return to previous session');
     window.__codexObserverCleanup();
     check(!document.querySelector('#observer-white-dragon,[data-codex-observer]'),'cleanup');
   } catch(e) { failures.push(e.message); }

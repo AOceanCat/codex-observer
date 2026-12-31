@@ -13,6 +13,8 @@ pub struct SessionStats {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pet_assets: Option<&'static str>,
     pub state: &'static str,
+    #[serde(skip)]
+    pub turn_begin_ms: Option<u64>,
     pub completed_at: Option<String>,
     pub turns: u64,
     pub request_top: Vec<(u64, u64, u64, u64, u64)>,
@@ -978,6 +980,7 @@ impl RolloutParser {
                 stats.completed_at = None;
                 *turn_start_output = Some(*current_output_tokens);
                 *turn_start_ts_ms = ts.and_then(parse_iso_ms);
+                stats.turn_begin_ms = turn_start_ts_ms.and_then(|v| v.try_into().ok());
             }
             "token_count" => {
                 if let Some(info) = p.get("info") {
@@ -1110,19 +1113,22 @@ impl RolloutParser {
                     if !observed[i] || turn_start_output.is_none() {
                         continue;
                     }
+                    // Reset estimates jitter. Compare to the original, unexpired anchor.
+                    let same_window = |old: Option<u64>| old.zip(reset).is_some_and(|(a,b)|
+                        a > event_at / 1000 && a.abs_diff(b) <= 30);
                     if baseline[i].is_none() {
                         // A short turn may have only one sample after an idle gap.
                         // An unchanged reading in the same window shows no visible
                         // movement. Never attribute a change across the gap to it.
                         let prior = if i == 0 { (before.0, before.2) } else { (before.1, before.3) };
-                        if reset.is_some() && prior == (left, reset) {
+                        if same_window(prior.1) && prior.0 == left {
                             stats.delta[i] = Some(0.);
                         }
                         baseline[i] = left;
                         resets[i] = reset;
                         continue;
                     }
-                    stats.delta[i] = if resets[i] == reset {
+                    stats.delta[i] = if same_window(resets[i]) {
                         baseline[i].zip(left).and_then(|(a, b)| (a >= b).then_some(a - b))
                     } else {
                         None
@@ -1170,7 +1176,7 @@ pub fn parse_rollout_file(path: &Path) -> Option<(SessionStats, bool)> {
     Some(parser.snapshot())
 }
 
-fn parse_iso_ms(s: &str) -> Option<i64> {
+pub(crate) fn parse_iso_ms(s: &str) -> Option<i64> {
     let s = s.trim();
     let bytes = s.as_bytes();
     if bytes.len() < 19 || bytes[4] != b'-' || bytes[7] != b'-'
@@ -1718,6 +1724,8 @@ fn qa_quoted_windows_file_arguments() {
 fn short_turn_after_idle_reports_only_unchanged_same_window() {
     for (prior, reset, expected) in [
         (Some(74.), Some(500), Some(0.)),
+        (Some(74.), Some(494), Some(0.)),
+        (Some(74.), Some(531), None),
         (Some(76.), Some(500), None),
         (Some(74.), Some(150), None),
         (None, None, None),
@@ -1750,6 +1758,12 @@ fn turn_delta_excludes_idle_gap_and_missing_windows() {
     assert_eq!(p.stats.delta, [None, None]);
     p.parse_line(&sample(2, 28, 500));
     assert_eq!(p.stats.delta, [Some(3.), None]);
-    p.parse_line(&sample(3, 1, 900));
+    p.parse_line(&sample(3, 30, 506));
+    assert_eq!(p.stats.delta, [Some(5.), None]);
+    p.parse_line(&sample(4, 31, 496));
+    assert_eq!(p.stats.delta, [Some(6.), None]);
+    p.parse_line(&sample(5, 32, 531));
+    assert_eq!(p.stats.delta, [None, None]);
+    p.parse_line(&sample(6, 1, 900));
     assert_eq!(p.stats.delta, [None, None]);
 }
